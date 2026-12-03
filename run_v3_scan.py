@@ -26,7 +26,7 @@ import datetime
 
 import pandas as pd
 
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 
 
@@ -86,6 +86,59 @@ from core.notifier.dispatcher import ProactiveNotifier
 
 
 SHADOW_MODE = os.getenv("SHADOW_MODE", "false").lower() in ["true", "1", "yes"]
+
+
+def _parse_utc_timestamp(ts_str: str) -> datetime.datetime:
+    """Parse SQLite or Supabase ISO-8601 timestamp string into a UTC-aware datetime."""
+    cleaned = str(ts_str).strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def check_and_notify_schwab_token_expiry(
+    date_str: str,
+    notifier: Any,
+    schwab_auth_url: Optional[str] = None,
+    threshold_hours: float = 132.0,
+    now_utc: Optional[datetime.datetime] = None,
+    conn: Optional[Any] = None,
+) -> bool:
+    """
+    Send a proactive renewal reminder when Schwab's 7-day refresh token reaches
+    the warning age threshold (default 132h = 5.5 days), deduplicated per day.
+    Returns True if a reminder alert was dispatched, False otherwise.
+    """
+    from database import get_broker_refresh_token
+    from core.sanity.signal_guard import is_signal_already_sent, mark_signal_sent
+
+    _, tok_upd = get_broker_refresh_token("SCHWAB")
+    if not tok_upd:
+        return False
+
+    upd_dt = _parse_utc_timestamp(tok_upd)
+    now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    age_hours = (now_dt - upd_dt).total_seconds() / 3600.0
+    if age_hours < threshold_hours:
+        return False
+
+    if is_signal_already_sent(date_str, "SCHWAB_TOKEN_RENEWAL", "ALERT", conn=conn):
+        return False
+
+    days_used = age_hours / 24.0
+    rem_msg = [
+        f"Charles Schwab (嘉信理财) Refresh Token 已使用 {days_used:.1f} 天（官方有效期 7 天），即将过期。",
+        f"👉 请在手机或电脑点击以下链接完成一次登录，看板将自动接收回调并重置 7 天有效期：\n{schwab_auth_url}"
+        if schwab_auth_url
+        else "请重新登录嘉信授权续约。",
+    ]
+    notifier.dispatch_technical_alert("⏰ 嘉信授权即将到期提醒 (一键点击续约)", rem_msg)
+    mark_signal_sent(date_str, "SCHWAB_TOKEN_RENEWAL", "ALERT", 0.0, conn=conn)
+    return True
+
 
 
 
@@ -517,20 +570,9 @@ def run_pipeline() -> Dict[str, Any]:
     else:
         # Proactive 5.5-day renewal reminder before the 7-day hard expiry
         try:
-            from database import get_broker_refresh_token
-            from core.sanity.signal_guard import is_signal_already_sent, mark_signal_sent
-            _, tok_upd = get_broker_refresh_token("SCHWAB")
-            if tok_upd:
-                upd_dt = datetime.datetime.strptime(tok_upd[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
-                age_hours = (datetime.datetime.now(datetime.timezone.utc) - upd_dt).total_seconds() / 3600.0
-                if age_hours >= 132.0 and not is_signal_already_sent(date_str, "SCHWAB_TOKEN_RENEWAL", "ALERT", 0.0):
-                    days_used = age_hours / 24.0
-                    rem_msg = [
-                        f"Charles Schwab (嘉信理财) Refresh Token 已使用 {days_used:.1f} 天（官方有效期 7 天），即将过期。",
-                        f"👉 请在手机或电脑点击以下链接完成一次登录，看板将自动接收回调并重置 7 天有效期：\n{schwab_auth_url}" if schwab_auth_url else "请重新登录嘉信授权续约。"
-                    ]
-                    notifier.dispatch_technical_alert("⏰ 嘉信授权即将到期提醒 (一键点击续约)", rem_msg)
-                    mark_signal_sent(date_str, "SCHWAB_TOKEN_RENEWAL", "ALERT", 0.0)
+            check_and_notify_schwab_token_expiry(
+                date_str, notifier, schwab_auth_url=schwab_auth_url
+            )
         except Exception as e:
             print(f"Note: Schwab token age check skipped: {e}")
 

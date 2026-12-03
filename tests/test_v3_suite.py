@@ -1127,7 +1127,82 @@ class TestV3SystemSuite(unittest.TestCase):
         self.assertEqual(bal.total_equity, 0.0)
         self.assertEqual(bal.account_id, "SCHWAB_UNKNOWN")
 
+    def test_25_schwab_token_renewal_proactive_alert_and_dedup(self):
+        import datetime
+        import sqlite3
+        from unittest.mock import patch, MagicMock
+        import run_v3_scan
+
+        mem_conn = sqlite3.connect(":memory:")
+        mock_notifier = MagicMock()
+        now_utc = datetime.datetime(2026, 12, 2, 16, 0, 0, tzinfo=datetime.timezone.utc)
+        # Token updated 140 hours ago (5.83 days >= 5.5-day threshold)
+        stale_upd = "2026-11-26 20:00:00"
+        auth_url = "https://api.schwabapi.com/v1/oauth/authorize?client_id=test"
+
+        with patch("database.get_broker_refresh_token", return_value=("fake_rt", stale_upd)):
+            sent_first = run_v3_scan.check_and_notify_schwab_token_expiry(
+                "2026-12-02",
+                mock_notifier,
+                schwab_auth_url=auth_url,
+                now_utc=now_utc,
+                conn=mem_conn,
+            )
+            # Second call on the same date must be deduplicated via sent_signals_cache
+            sent_second = run_v3_scan.check_and_notify_schwab_token_expiry(
+                "2026-12-02",
+                mock_notifier,
+                schwab_auth_url=auth_url,
+                now_utc=now_utc,
+                conn=mem_conn,
+            )
+
+        self.assertTrue(sent_first)
+        self.assertFalse(sent_second)
+        self.assertEqual(mock_notifier.dispatch_technical_alert.call_count, 1)
+        title, msgs = mock_notifier.dispatch_technical_alert.call_args[0]
+        self.assertIn("嘉信授权即将到期提醒", title)
+        self.assertTrue(any(auth_url in m for m in msgs))
+        mem_conn.close()
+
+    def test_26_schwab_token_renewal_handles_iso_timestamps_and_boundaries(self):
+        import datetime
+        import sqlite3
+        from unittest.mock import patch, MagicMock
+        import run_v3_scan
+
+        mem_conn = sqlite3.connect(":memory:")
+        mock_notifier = MagicMock()
+        now_utc = datetime.datetime(2026, 12, 2, 16, 0, 0, tzinfo=datetime.timezone.utc)
+
+        # 1. Fresh token (< 132h) must NOT trigger alert
+        fresh_upd = "2026-11-29T16:00:00+00:00"  # 72h ago
+        with patch("database.get_broker_refresh_token", return_value=("fake_rt", fresh_upd)):
+            sent = run_v3_scan.check_and_notify_schwab_token_expiry(
+                "2026-12-02", mock_notifier, now_utc=now_utc, conn=mem_conn
+            )
+        self.assertFalse(sent)
+        self.assertEqual(mock_notifier.dispatch_technical_alert.call_count, 0)
+
+        # 2. Missing updated_at must safely return False
+        with patch("database.get_broker_refresh_token", return_value=(None, None)):
+            sent_none = run_v3_scan.check_and_notify_schwab_token_expiry(
+                "2026-12-02", mock_notifier, now_utc=now_utc, conn=mem_conn
+            )
+        self.assertFalse(sent_none)
+
+        # 3. Supabase ISO-8601 'Z' format >= 132h must parse cleanly and trigger alert
+        iso_stale_upd = "2026-11-26T12:00:00Z"  # 148h ago
+        with patch("database.get_broker_refresh_token", return_value=("fake_rt", iso_stale_upd)):
+            sent_iso = run_v3_scan.check_and_notify_schwab_token_expiry(
+                "2026-12-02", mock_notifier, schwab_auth_url=None, now_utc=now_utc, conn=mem_conn
+            )
+        self.assertTrue(sent_iso)
+        self.assertEqual(mock_notifier.dispatch_technical_alert.call_count, 1)
+        mem_conn.close()
+
 if __name__ == "__main__":
 
     unittest.main()
+
 
