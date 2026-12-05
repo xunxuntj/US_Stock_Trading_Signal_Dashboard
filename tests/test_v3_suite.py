@@ -1335,6 +1335,107 @@ class TestV3SystemSuite(unittest.TestCase):
         self.assertEqual(len(buys), 5)
         self.assertAlmostEqual(sum(b["target_val"] for b in buys), 50000.0, places=2)
 
+    def test_30_atr_shrink_only_sizing_caps_and_shrinks_high_vol(self):
+        from core.sanity.signal_guard import calculate_atr_position_weight, scan_v229_entry_signals
+
+        dates = pd.date_range("2026-01-01", periods=60)
+        latest_dt = dates[-1]
+        st_flip = [-1] * 59 + [1]
+
+        # 1. Low-vol SPY (ATR% = 1.5%) -> raw = 1.2% / 4.5% = 26.7% -> MUST cap strictly at 10.0%
+        df_spy = pd.DataFrame({"Close": [100.0] * 60, "EMA200": [90.0] * 60, "ST_trend": st_flip, "ATR": [1.5] * 60}, index=dates)
+        w_spy, atr_spy = calculate_atr_position_weight(df_spy, latest_dt, cap_pct=0.10)
+        self.assertAlmostEqual(w_spy, 0.10, places=4)
+        self.assertAlmostEqual(atr_spy, 0.015, places=4)
+
+        # 2. High-vol SOXX (ATR% = 6.7%) -> raw = 1.2% / (3 * 6.7%) = 5.97% -> MUST shrink below 10%
+        df_soxx = pd.DataFrame({"Close": [100.0] * 60, "EMA200": [90.0] * 60, "ST_trend": st_flip, "ATR": [6.7] * 60}, index=dates)
+        w_soxx, _ = calculate_atr_position_weight(df_soxx, latest_dt, cap_pct=0.10)
+        self.assertAlmostEqual(w_soxx, 0.012 / (3.0 * 0.067), places=4)
+        self.assertLess(w_soxx, 0.065)
+
+        # 3. Extreme-vol BITO (ATR% = 20%) -> raw = 2.0% -> MUST floor at 3.0% (MIN_TREND_POSITION_PCT)
+        df_bito = pd.DataFrame({"Close": [100.0] * 60, "EMA200": [90.0] * 60, "ST_trend": st_flip, "ATR": [20.0] * 60}, index=dates)
+        w_bito, _ = calculate_atr_position_weight(df_bito, latest_dt, cap_pct=0.10)
+        self.assertAlmostEqual(w_bito, 0.03, places=4)
+
+        # 4. Missing / NaN / zero ATR -> Fail-safe fallback to cap_pct
+        df_no_atr = pd.DataFrame({"Close": [100.0] * 60, "EMA200": [90.0] * 60, "ST_trend": st_flip}, index=dates)
+        w_fb, atr_fb = calculate_atr_position_weight(df_no_atr, latest_dt, cap_pct=0.08)
+        self.assertAlmostEqual(w_fb, 0.08, places=4)
+        self.assertIsNone(atr_fb)
+
+        # 5. End-to-end check: SOXX buy action target_val reflects shrunk weight and notes ATR缩仓
+        df_jepq = pd.DataFrame({"Close": [100.0] * 60, "EMA200": [90.0] * 60, "ST_trend": [1] * 60}, index=dates)
+        pos_df = pd.DataFrame([{"ticker": "JEPQ", "shares": 1000.0, "cost_basis": 100.0, "layer": "L0", "account": "Charles Schwab (嘉信理财)"}])
+        buys, _ = scan_v229_entry_signals(pos_df, {"SOXX": df_soxx, "JEPQ": df_jepq}, latest_dt, "2026-03-01", s5fi_val=60.0)
+        self.assertEqual(len(buys), 1)
+        self.assertAlmostEqual(buys[0]["target_val"], 100000.0 * w_soxx, places=1)
+        self.assertIn("ATR缩仓", buys[0]["reason"])
+
+    def test_31_jepq_bear_regime_trim_restore_and_hysteresis_band(self):
+        from core.sanity.signal_guard import scan_jepq_regime_rebalance
+
+        dates = pd.date_range("2026-01-01", periods=60)
+        latest_dt = dates[-1]
+        df_jepq = pd.DataFrame({"Close": [50.0] * 60}, index=dates)
+        df_sgov = pd.DataFrame({"Close": [100.0] * 60}, index=dates)
+
+        # 1. Bear Defense (QQQ < EMA200 & ST=-1) with JEPQ at 60% ($60k / $100k) -> MUST emit SELL $35k to reach 25%
+        df_qqq_bear = pd.DataFrame({"Close": [450.0] * 60, "EMA200": [500.0] * 60, "ST_trend": [-1] * 60}, index=dates)
+        pos_normal = pd.DataFrame([
+            {"ticker": "JEPQ", "shares": 1200.0, "cost_basis": 50.0, "layer": "L0", "account": "Charles Schwab (嘉信理财)"},
+            {"ticker": "SGOV", "shares": 400.0, "cost_basis": 100.0, "layer": "SGOV", "account": "Charles Schwab (嘉信理财)"},
+        ])
+        acts_trim, info_trim = scan_jepq_regime_rebalance(
+            pos_normal, {"QQQ": df_qqq_bear, "JEPQ": df_jepq, "SGOV": df_sgov}, latest_dt, "2026-12-05", nav=100000.0
+        )
+        self.assertTrue(info_trim["bear_defense"])
+        self.assertEqual(len(acts_trim), 1)
+        self.assertEqual(acts_trim[0]["action"], "SELL")
+        self.assertEqual(acts_trim[0]["ticker"], "JEPQ")
+        self.assertAlmostEqual(acts_trim[0]["target_val"], 35000.0, places=2)
+
+        # 2. Hysteresis band: Bear Defense with JEPQ at 27% (within 25% + 3% band) -> MUST emit NO action
+        pos_in_band = pd.DataFrame([
+            {"ticker": "JEPQ", "shares": 540.0, "cost_basis": 50.0, "layer": "L0", "account": "Charles Schwab (嘉信理财)"},
+            {"ticker": "SGOV", "shares": 730.0, "cost_basis": 100.0, "layer": "SGOV", "account": "Charles Schwab (嘉信理财)"},
+        ])
+        acts_band, _ = scan_jepq_regime_rebalance(
+            pos_in_band, {"QQQ": df_qqq_bear, "JEPQ": df_jepq, "SGOV": df_sgov}, latest_dt, "2026-12-05", nav=100000.0
+        )
+        self.assertEqual(acts_band, [])
+
+        # 3. Normal Regime (QQQ > EMA200) with JEPQ at 25% & SGOV at 75% -> MUST emit BUY $35k to restore 60%
+        df_qqq_bull = pd.DataFrame({"Close": [520.0] * 60, "EMA200": [500.0] * 60, "ST_trend": [1] * 60}, index=dates)
+        pos_bear = pd.DataFrame([
+            {"ticker": "JEPQ", "shares": 500.0, "cost_basis": 50.0, "layer": "L0", "account": "Charles Schwab (嘉信理财)"},
+            {"ticker": "SGOV", "shares": 750.0, "cost_basis": 100.0, "layer": "SGOV", "account": "Charles Schwab (嘉信理财)"},
+        ])
+        acts_rest, info_rest = scan_jepq_regime_rebalance(
+            pos_bear, {"QQQ": df_qqq_bull, "JEPQ": df_jepq, "SGOV": df_sgov}, latest_dt, "2026-12-05", nav=100000.0
+        )
+        self.assertFalse(info_rest["bear_defense"])
+        self.assertEqual(len(acts_rest), 1)
+        self.assertEqual(acts_rest[0]["action"], "BUY")
+        self.assertAlmostEqual(acts_rest[0]["target_val"], 35000.0, places=2)
+
+        # 4. Normal Regime with JEPQ at 25% but SGOV = 0 -> MUST NOT force-sell trend positions
+        pos_no_sgov = pd.DataFrame([
+            {"ticker": "JEPQ", "shares": 500.0, "cost_basis": 50.0, "layer": "L0", "account": "Charles Schwab (嘉信理财)"},
+        ])
+        acts_no_sgov, _ = scan_jepq_regime_rebalance(
+            pos_no_sgov, {"QQQ": df_qqq_bull, "JEPQ": df_jepq, "SGOV": df_sgov}, latest_dt, "2026-12-05", nav=100000.0
+        )
+        self.assertEqual(acts_no_sgov, [])
+
+        # 5. Fail-safe: Missing QQQ data -> emits zero actions
+        acts_missing, info_missing = scan_jepq_regime_rebalance(
+            pos_normal, {"JEPQ": df_jepq, "SGOV": df_sgov}, latest_dt, "2026-12-05", nav=100000.0
+        )
+        self.assertEqual(acts_missing, [])
+        self.assertEqual(info_missing["status"], "SKIPPED_NO_DATA")
+
 if __name__ == "__main__":
 
     unittest.main()

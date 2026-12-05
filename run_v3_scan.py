@@ -71,6 +71,7 @@ from core.sanity.signal_guard import (
     get_canonical_layer,
     aggregate_positions_by_ticker,
     scan_v229_entry_signals,
+    scan_jepq_regime_rebalance,
 )
 
 from core.broker.manager import MultiBrokerManager
@@ -293,9 +294,7 @@ def run_pipeline() -> Dict[str, Any]:
     if exit_warnings:
         print(f"⚠️ Exit Scan Warnings: {exit_warnings}")
 
-    # 2.2 Unified Entry Checks (Single Source of Truth with signal_engine.py)
-    # Fixes L2 deadlock (no prev_trend == -1 requirement on child), supports delayed
-    # confirmation window (D+1..D+4 with ATR anti-chase guard), and tracks trend capacity.
+    # 2.2 Unified Entry Checks (v2.30 C5: ATR Shrink-Only + D+5 Window + L2 fix)
     entry_actions, nav = scan_v229_entry_signals(
         agg_pos_df,
         data,
@@ -305,7 +304,22 @@ def run_pipeline() -> Dict[str, Any]:
         existing_actions=exit_actions,
     )
 
-    actions: List[Dict[str, Any]] = list(exit_actions) + list(entry_actions)
+    # 2.3 L0 Base (JEPQ) Bear-Market Regime Rebalance (v2.30 C5: QQQ < EMA200 & ST=-1 -> 25%)
+    jepq_regime_actions, jepq_regime_info = scan_jepq_regime_rebalance(
+        agg_pos_df,
+        data,
+        latest_date,
+        date_str,
+        nav,
+    )
+    if jepq_regime_info.get("status") in ("BEAR_DEFENSE", "NORMAL"):
+        print(
+            f"🛡️ [L0 Regime] Status={jepq_regime_info['status']} | "
+            f"JEPQ Current={jepq_regime_info['current_jepq_pct']*100:.1f}% vs "
+            f"Target={jepq_regime_info['target_jepq_pct']*100:.0f}%"
+        )
+
+    actions: List[Dict[str, Any]] = list(exit_actions) + list(jepq_regime_actions) + list(entry_actions)
     print(f"Generated {len(actions)} signal(s).")
 
 

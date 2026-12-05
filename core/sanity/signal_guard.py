@@ -14,8 +14,10 @@ import pandas as pd
 from config import (
     EQUITY_L1_TICKERS, EQUITY_L2_WHITELIST, NON_EQUITY_TICKERS,
     BASE_TICKERS, DB_PATH, INITIAL_CAPITAL,
+    JEPQ_TARGET_PCT, JEPQ_BEAR_TARGET_PCT, JEPQ_REBALANCE_BAND_PCT,
     S5FI_L1_THRESHOLD, S5FI_L2_THRESHOLD, MAX_TREND_CAPACITY_PCT,
     SINGLE_POSITION_CAP_PCT, L2_POSITION_CAP_PCT,
+    USE_ATR_VOL_SIZING, ATR_RISK_BUDGET_PCT, ATR_STOP_MULTIPLIER, MIN_TREND_POSITION_PCT,
     ENTRY_CONFIRM_WINDOW_DAYS, ENTRY_MAX_ATR_EXTENSION,
 )
 
@@ -315,6 +317,40 @@ def is_within_entry_confirmation_window(
     return True, days_since_flip, f"delayed_confirm_D+{days_since_flip}"
 
 
+def calculate_atr_position_weight(
+    df_t: pd.DataFrame,
+    latest_date: Any,
+    cap_pct: float,
+    risk_budget_pct: float = ATR_RISK_BUDGET_PCT,
+    stop_mult: float = ATR_STOP_MULTIPLIER,
+    min_pct: float = MIN_TREND_POSITION_PCT,
+) -> Tuple[float, Optional[float]]:
+    """
+    v2.30 (C5) ATR Volatility-Targeting Sizing (Shrink-Only).
+    Computes target NAV weight = clamp(risk_budget / (stop_mult * ATR%), min_pct, cap_pct).
+    - Never exceeds `cap_pct` (10% L1/Non-Equity, 8% L2) to avoid 55% capacity crowding.
+    - Automatically shrinks high-volatility assets (e.g. SOXX, QLD, BITO) so a 3*ATR stop
+      caps single-trade NAV drawdown near `risk_budget_pct` (1.2% NAV).
+    - Fail-safe: if ATR or Close is missing/invalid, gracefully falls back to `cap_pct`.
+    Returns (weight_pct, atr_pct_or_none).
+    """
+    if df_t is None or df_t.empty or latest_date not in df_t.index:
+        return float(cap_pct), None
+    row = df_t.loc[latest_date]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[-1]
+    close_val = row.get("Close") if hasattr(row, "get") else row["Close"]
+    atr_val = row.get("ATR") if "ATR" in df_t.columns else None
+    if pd.isna(close_val) or float(close_val) <= 0 or atr_val is None or pd.isna(atr_val) or float(atr_val) <= 0:
+        return float(cap_pct), None
+
+    atr_pct = float(atr_val) / float(close_val)
+    stop_dist_pct = max(0.01, float(stop_mult) * atr_pct)
+    raw_weight = float(risk_budget_pct) / stop_dist_pct
+    weight = max(float(min_pct), min(float(cap_pct), raw_weight))
+    return weight, atr_pct
+
+
 def scan_v229_entry_signals(
     positions_df: pd.DataFrame,
     data_dict: Dict[str, pd.DataFrame],
@@ -325,9 +361,10 @@ def scan_v229_entry_signals(
     cash_balance: float = 0.0,
     window_days: int = ENTRY_CONFIRM_WINDOW_DAYS,
     max_atr_extension: float = ENTRY_MAX_ATR_EXTENSION,
+    use_atr_sizing: bool = USE_ATR_VOL_SIZING,
 ) -> Tuple[List[Dict[str, Any]], float]:
     """
-    Single-source-of-truth v2.29 entry signal scanner shared by both `run_v3_scan.py`
+    Single-source-of-truth v2.30 (C5) entry signal scanner shared by both `run_v3_scan.py`
     and `signal_engine.py`.
 
     Guarantees:
@@ -338,7 +375,9 @@ def scan_v229_entry_signals(
     3. L2 entries (e.g. QLD under QQQ) strictly follow the execution card: parent L1
        held & bullish (`ST_trend == 1`), child `ST_trend == 1`, and `S5FI >= 55%`
        (NO erroneous `prev_trend == -1` deadlock).
-    4. Every generated BUY increments `trend_val` so multi-signal days never breach
+    4. ATR Shrink-Only Sizing (`use_atr_sizing=True`): caps at 10%/8% NAV and shrinks
+       high-volatility tickers to 1.2% NAV risk budget per 3*ATR stop.
+    5. Every generated BUY increments `trend_val` so multi-signal days never breach
        `MAX_TREND_CAPACITY_PCT` (55% NAV).
     """
     actions: List[Dict[str, Any]] = []
@@ -372,6 +411,14 @@ def scan_v229_entry_signals(
             or any(a["ticker"] == ticker for a in actions)
         )
 
+    def _size_position(df_t: pd.DataFrame, cap_pct: float) -> Tuple[float, str]:
+        if use_atr_sizing:
+            w, atr_pct = calculate_atr_position_weight(df_t, latest_date, cap_pct)
+            if atr_pct is not None and w < cap_pct - 1e-4:
+                return nav * w, f" | ATR缩仓 {w*100:.1f}% (ATR={atr_pct*100:.1f}%)"
+            return nav * w, ""
+        return nav * cap_pct, ""
+
     # 1. Equity L1 Entries (SPY, QQQ, SOXX)
     for t in EQUITY_L1_TICKERS:
         if t not in data_dict or _already_planned_or_held(t):
@@ -383,7 +430,7 @@ def scan_v229_entry_signals(
         if not eligible:
             continue
         if s5fi_val >= S5FI_L1_THRESHOLD:
-            target_val = nav * SINGLE_POSITION_CAP_PCT
+            target_val, sizing_note = _size_position(df_t, SINGLE_POSITION_CAP_PCT)
             if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
                 price = float(df_t.loc[latest_date, "Close"])
                 confirm_note = "ST flipped Bullish (+1)" if days_since_flip == 0 else f"ST Bullish confirmed (D+{days_since_flip} window)"
@@ -391,10 +438,10 @@ def scan_v229_entry_signals(
                     "date": date_str,
                     "ticker": t,
                     "action": "BUY",
-                    "target_val": target_val,
+                    "target_val": round(target_val, 2),
                     "shares": round(target_val / price, 2) if price > 0 else 0.0,
                     "price": price,
-                    "reason": f"L1 Entry ({t}): Price > EMA200, {confirm_note}, S5FI ({s5fi_val:.1f}%) >= {S5FI_L1_THRESHOLD:.0f}%",
+                    "reason": f"L1 Entry ({t}): Price > EMA200, {confirm_note}, S5FI ({s5fi_val:.1f}%) >= {S5FI_L1_THRESHOLD:.0f}%{sizing_note}",
                     "layer": "L1",
                 })
                 trend_val += target_val
@@ -419,17 +466,17 @@ def scan_v229_entry_signals(
                 continue
             r_c = df_c.loc[latest_date]
             if int(r_c["ST_trend"]) == 1 and s5fi_val >= S5FI_L2_THRESHOLD:
-                target_val = nav * L2_POSITION_CAP_PCT
+                target_val, sizing_note = _size_position(df_c, L2_POSITION_CAP_PCT)
                 if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
                     price = float(r_c["Close"])
                     actions.append({
                         "date": date_str,
                         "ticker": child_t,
                         "action": "BUY",
-                        "target_val": target_val,
+                        "target_val": round(target_val, 2),
                         "shares": round(target_val / price, 2) if price > 0 else 0.0,
                         "price": price,
-                        "reason": f"L2 Entry ({child_t}): Parent L1 ({l1_parent}) Bullish, ST Bullish (+1), S5FI ({s5fi_val:.1f}%) >= {S5FI_L2_THRESHOLD:.0f}%",
+                        "reason": f"L2 Entry ({child_t}): Parent L1 ({l1_parent}) Bullish, ST Bullish (+1), S5FI ({s5fi_val:.1f}%) >= {S5FI_L2_THRESHOLD:.0f}%{sizing_note}",
                         "layer": "L2",
                     })
                     trend_val += target_val
@@ -444,7 +491,7 @@ def scan_v229_entry_signals(
         )
         if not eligible:
             continue
-        target_val = nav * SINGLE_POSITION_CAP_PCT
+        target_val, sizing_note = _size_position(df_t, SINGLE_POSITION_CAP_PCT)
         if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
             price = float(df_t.loc[latest_date, "Close"])
             confirm_note = "ST flipped Bullish (+1)" if days_since_flip == 0 else f"ST Bullish confirmed (D+{days_since_flip} window)"
@@ -452,12 +499,132 @@ def scan_v229_entry_signals(
                 "date": date_str,
                 "ticker": t,
                 "action": "BUY",
-                "target_val": target_val,
+                "target_val": round(target_val, 2),
                 "shares": round(target_val / price, 2) if price > 0 else 0.0,
                 "price": price,
-                "reason": f"Non-Equity Entry ({t}): Price > EMA200, {confirm_note} (S5FI Exempt)",
+                "reason": f"Non-Equity Entry ({t}): Price > EMA200, {confirm_note} (S5FI Exempt){sizing_note}",
                 "layer": "Non-Equity",
             })
             trend_val += target_val
 
     return actions, nav
+
+
+def scan_jepq_regime_rebalance(
+    positions_df: pd.DataFrame,
+    data_dict: Dict[str, pd.DataFrame],
+    latest_date: Any,
+    date_str: str,
+    nav: float,
+    bear_target_pct: float = JEPQ_BEAR_TARGET_PCT,
+    normal_target_pct: float = JEPQ_TARGET_PCT,
+    rebalance_band_pct: float = JEPQ_REBALANCE_BAND_PCT,
+    min_trade_val: float = 500.0,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    v2.30 (C5) L0 Base (JEPQ) Bear-Market Regime De-Risking Scanner.
+    - Bear Defense Active when `QQQ Close < QQQ EMA200` AND `QQQ ST_trend == -1`:
+      Target JEPQ = `bear_target_pct` (25% NAV); excess JEPQ is trimmed into SGOV.
+    - Normal Regime when `QQQ Close >= QQQ EMA200` OR `QQQ ST_trend == +1`:
+      Target JEPQ = `normal_target_pct` (60% NAV); restored from available SGOV buffer only
+      (never forces liquidation of active trend positions).
+    - Hysteresis band (`rebalance_band_pct` = 3% NAV) and `min_trade_val` ($500) prevent
+      noisy micro-rebalance alerts.
+    - Fail-safe: if QQQ or JEPQ market data is missing/invalid, emits zero actions.
+    """
+    actions: List[Dict[str, Any]] = []
+    info: Dict[str, Any] = {
+        "bear_defense": False,
+        "target_jepq_pct": normal_target_pct,
+        "current_jepq_pct": 0.0,
+        "status": "SKIPPED_NO_DATA",
+    }
+
+    if nav <= 0 or "QQQ" not in data_dict or "JEPQ" not in data_dict:
+        return actions, info
+
+    df_qqq = data_dict["QQQ"]
+    df_jepq = data_dict["JEPQ"]
+    if (
+        df_qqq is None or df_qqq.empty or latest_date not in df_qqq.index
+        or df_jepq is None or df_jepq.empty or latest_date not in df_jepq.index
+    ):
+        return actions, info
+
+    qqq_row = df_qqq.loc[latest_date]
+    if isinstance(qqq_row, pd.DataFrame):
+        qqq_row = qqq_row.iloc[-1]
+    if "EMA200" not in df_qqq.columns or "ST_trend" not in df_qqq.columns:
+        return actions, info
+    if pd.isna(qqq_row["Close"]) or pd.isna(qqq_row["EMA200"]) or pd.isna(qqq_row["ST_trend"]):
+        return actions, info
+
+    jepq_price = float(df_jepq.loc[latest_date, "Close"])
+    if jepq_price <= 0:
+        return actions, info
+
+    qqq_close = float(qqq_row["Close"])
+    qqq_ema200 = float(qqq_row["EMA200"])
+    qqq_st = int(qqq_row["ST_trend"])
+    bear_defense = (qqq_close < qqq_ema200) and (qqq_st == -1)
+    target_pct = bear_target_pct if bear_defense else normal_target_pct
+
+    agg_pos = aggregate_positions_by_ticker(positions_df)
+    jepq_shares = float(agg_pos["JEPQ"]["shares"]) if "JEPQ" in agg_pos else 0.0
+    jepq_val = jepq_shares * jepq_price
+    current_pct = jepq_val / nav
+
+    sgov_val = 0.0
+    if "SGOV" in agg_pos and "SGOV" in data_dict and latest_date in data_dict["SGOV"].index:
+        sgov_px = float(data_dict["SGOV"].loc[latest_date, "Close"])
+        if sgov_px > 0:
+            sgov_val = float(agg_pos["SGOV"]["shares"]) * sgov_px
+
+    info.update({
+        "bear_defense": bear_defense,
+        "target_jepq_pct": target_pct,
+        "current_jepq_pct": current_pct,
+        "status": "BEAR_DEFENSE" if bear_defense else "NORMAL",
+    })
+
+    if bear_defense:
+        # Trim JEPQ down to bear_target_pct (25%) if above target + band
+        if current_pct > (bear_target_pct + rebalance_band_pct):
+            trim_val = jepq_val - (nav * bear_target_pct)
+            if trim_val >= min_trade_val:
+                trim_shares = round(trim_val / jepq_price, 2)
+                actions.append({
+                    "date": date_str,
+                    "ticker": "JEPQ",
+                    "action": "SELL",
+                    "target_val": round(trim_val, 2),
+                    "shares": trim_shares,
+                    "price": jepq_price,
+                    "reason": (
+                        f"v2.30 L0 深熊降档 (JEPQ): QQQ (${qqq_close:.2f}) < EMA200 (${qqq_ema200:.2f}) 且 ST=-1，"
+                        f"将 JEPQ 从 {current_pct*100:.1f}% 降至 {bear_target_pct*100:.0f}%，变现资金泊入 SGOV 吃息"
+                    ),
+                    "layer": "L0",
+                })
+    else:
+        # Restore JEPQ back up to normal_target_pct (60%) from SGOV buffer if below target - band
+        if current_pct < (normal_target_pct - rebalance_band_pct) and sgov_val >= min_trade_val:
+            need_val = (nav * normal_target_pct) - jepq_val
+            buy_val = min(need_val, sgov_val)
+            if buy_val >= min_trade_val:
+                buy_shares = round(buy_val / jepq_price, 2)
+                actions.append({
+                    "date": date_str,
+                    "ticker": "JEPQ",
+                    "action": "BUY",
+                    "target_val": round(buy_val, 2),
+                    "shares": buy_shares,
+                    "price": jepq_price,
+                    "reason": (
+                        f"v2.30 L0 恢复常态 (JEPQ): QQQ 脱离深熊结构 (Close=${qqq_close:.2f} vs EMA200=${qqq_ema200:.2f}, ST={qqq_st:+d})，"
+                        f"变现 SGOV 将 JEPQ 从 {current_pct*100:.1f}% 恢复至目标 {normal_target_pct*100:.0f}%"
+                    ),
+                    "layer": "L0",
+                })
+
+    return actions, info

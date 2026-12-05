@@ -14,6 +14,7 @@ from core.sanity.signal_guard import (
     exhaustive_scan_trend_exits,
     aggregate_positions_by_ticker,
     scan_v229_entry_signals,
+    scan_jepq_regime_rebalance,
 )
 
 def ensure_latest_market_data():
@@ -95,7 +96,7 @@ def generate_v229_signals():
     # 1. Exit Checks via unified Signal Guard (single source of truth with run_v3_scan.py)
     exit_actions, _exit_warnings = exhaustive_scan_trend_exits(agg_pos_df, data, latest_date, date_str)
 
-    # 2. Entry Checks via unified Signal Guard (single source of truth with run_v3_scan.py)
+    # 2. Entry Checks via unified Signal Guard (v2.30 C5: ATR Shrink-Only + D+5 Window)
     entry_actions, nav = scan_v229_entry_signals(
         agg_pos_df,
         data,
@@ -104,6 +105,16 @@ def generate_v229_signals():
         s5fi_val,
         existing_actions=exit_actions,
     )
-    actions = list(exit_actions) + list(entry_actions)
+
+    # 3. L0 Base (JEPQ) Bear-Market Regime Rebalance (v2.30 C5: QQQ < EMA200 & ST=-1 -> 25%)
+    jepq_regime_actions, _regime_info = scan_jepq_regime_rebalance(
+        agg_pos_df,
+        data,
+        latest_date,
+        date_str,
+        nav,
+    )
+
+    actions = list(exit_actions) + list(jepq_regime_actions) + list(entry_actions)
 
     return date_str, nav, s5fi_val, actions
