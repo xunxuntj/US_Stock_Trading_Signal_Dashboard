@@ -19,6 +19,10 @@ L2_POSITION_CAP_PCT = 0.08      # 8% NAV per L2 position
 S5FI_L1_THRESHOLD = 45.0
 S5FI_L2_THRESHOLD = 55.0
 
+# Entry Confirmation Window (prevents permanent missed entries when breadth/EMA clears shortly after ST flip)
+ENTRY_CONFIRM_WINDOW_DAYS = 5      # Trading days after ST flip (-1 -> +1) allowed for delayed confirmation
+ENTRY_MAX_ATR_EXTENSION = 1.5      # Max price extension above flip-day close in ATR units to avoid chasing
+
 # Tickers Universe
 EQUITY_L1_TICKERS = ["SPY", "QQQ", "SOXX"]
 EQUITY_L2_WHITELIST = {

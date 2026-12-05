@@ -64,9 +64,14 @@ import backtest_engine as be
 
 # v3.0 Core Modules
 
-from core.sanity.data_guard import check_universe_data_health, is_us_trading_day, is_us_market_open_now
+from core.sanity.data_guard import check_universe_data_health, is_us_trading_day, is_us_market_open_now, resolve_s5fi_value
 
-from core.sanity.signal_guard import exhaustive_scan_trend_exits, get_canonical_layer
+from core.sanity.signal_guard import (
+    exhaustive_scan_trend_exits,
+    get_canonical_layer,
+    aggregate_positions_by_ticker,
+    scan_v229_entry_signals,
+)
 
 from core.broker.manager import MultiBrokerManager
 
@@ -260,230 +265,47 @@ def run_pipeline() -> Dict[str, Any]:
 
 
 
-    # S5FI Market Breadth
+    # S5FI Market Breadth (Fail-safe Guard: never silently lock equity gate to 0.0)
+    s5fi_val, s5fi_source, s5fi_warnings = resolve_s5fi_value(data, latest_date)
+    if s5fi_warnings:
+        print(f"⚠️ S5FI Breadth Guard Warnings ({s5fi_source}): {s5fi_warnings}")
+        if s5fi_source != "S5FI":
+            from core.sanity.signal_guard import is_signal_already_sent, mark_signal_sent
+            if not is_signal_already_sent(date_str, "S5FI_DATA_GUARD", "ALERT"):
+                notifier.dispatch_technical_alert(
+                    "S5FI 市场宽度数据异常告警 (已启用降级保护)",
+                    s5fi_warnings,
+                )
+                mark_signal_sent(date_str, "S5FI_DATA_GUARD", "ALERT", s5fi_val)
 
-    if "S5FI" in data and not data["S5FI"].empty:
-
-        if latest_date in data["S5FI"].index:
-
-            s5fi_val = float(data["S5FI"].loc[latest_date, "Close"])
-
-        else:
-
-            s5fi_val = float(data["S5FI"]["Close"].iloc[-1])
-
-    else:
-
-        s5fi_val = 50.0
-
-
-
-    current_prices = {t: data[t].loc[latest_date, 'Close'] for t in data if latest_date in data[t].index}
-
-
+    current_prices = {t: data[t].loc[latest_date, 'Close'] for t in data if t != "S5FI" and latest_date in data[t].index}
 
     # -------------------------------------------------------------------------
-
-    # STEP 2: Strategy Signal Generation (Zero Blind Spot Exit & Precise Entry)
-
+    # STEP 2: Strategy Signal Generation (Zero Blind Spot Exit & Unified Entry)
     # -------------------------------------------------------------------------
-
     print("\n[Step 2] Scanning Active Positions & Generating Strategy Signals...")
-
     db_pos_df = get_positions()
-
-
+    agg_positions = aggregate_positions_by_ticker(db_pos_df)
+    agg_pos_df = pd.DataFrame(list(agg_positions.values())) if agg_positions else pd.DataFrame()
 
     # 2.1 Exhaustive Exit Scans (Zero Blind Spot: eliminates SOXX 'TREND' bug)
-
-    exit_actions, exit_warnings = exhaustive_scan_trend_exits(db_pos_df, data, latest_date, date_str)
-
+    exit_actions, exit_warnings = exhaustive_scan_trend_exits(agg_pos_df, data, latest_date, date_str)
     if exit_warnings:
-
         print(f"⚠️ Exit Scan Warnings: {exit_warnings}")
 
-
-
-    actions: List[Dict[str, Any]] = list(exit_actions)
-
-
-
-    # Calculate Current NAV & Active Trend Allocation
-
-    current_pos_map = {row['ticker']: row for _, row in db_pos_df.iterrows()} if not db_pos_df.empty else {}
-
-    trend_val = sum(
-
-        pos['shares'] * current_prices[pos['ticker']]
-
-        for t, pos in current_pos_map.items()
-
-        if pos['layer'] not in ['L0', 'SGOV', 'LEGACY'] and pos['ticker'] in current_prices
-
+    # 2.2 Unified Entry Checks (Single Source of Truth with signal_engine.py)
+    # Fixes L2 deadlock (no prev_trend == -1 requirement on child), supports delayed
+    # confirmation window (D+1..D+4 with ATR anti-chase guard), and tracks trend capacity.
+    entry_actions, nav = scan_v229_entry_signals(
+        agg_pos_df,
+        data,
+        latest_date,
+        date_str,
+        s5fi_val,
+        existing_actions=exit_actions,
     )
 
-    jepq_val = current_pos_map['JEPQ']['shares'] * current_prices['JEPQ'] if 'JEPQ' in current_pos_map and 'JEPQ' in current_prices else 0.0
-
-    sgov_val = current_pos_map['SGOV']['shares'] * current_prices['SGOV'] if 'SGOV' in current_pos_map and 'SGOV' in current_prices else 0.0
-
-    nav = trend_val + jepq_val + sgov_val
-
-    if nav <= 0:
-
-        nav = INITIAL_CAPITAL
-
-
-
-    # 2.2 Entry Checks strictly adhering to existing v2.29 Strategy Card
-
-    # L1 Equities
-
-    for t in EQUITY_L1_TICKERS:
-
-        if t in current_pos_map or any(a['ticker'] == t for a in actions):
-
-            continue
-
-        df_t = data[t]
-
-        if latest_date not in df_t.index or prev_date not in df_t.index:
-
-            continue
-
-        row = df_t.loc[latest_date]
-
-        prev_trend = df_t.loc[prev_date, 'ST_trend']
-
-
-
-        if row['Close'] > row['EMA200'] and row['ST_trend'] == 1 and prev_trend == -1:
-
-            if s5fi_val >= S5FI_L1_THRESHOLD:
-
-                target_val = nav * SINGLE_POSITION_CAP_PCT
-
-                if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
-
-                    actions.append({
-
-                        "date": date_str, "ticker": t, "action": "BUY",
-
-                        "target_val": target_val,
-
-                        "shares": round(target_val / float(row['Close']), 2),
-
-                        "price": float(row['Close']),
-
-                        "reason": f"L1 Entry ({t}): Close > EMA200, ST flipped Bullish (+1), S5FI ({s5fi_val:.1f}%) >= 45%",
-
-                        "layer": "L1"
-
-                    })
-
-                    trend_val += target_val
-
-
-
-    # L2 Equities (QLD)
-
-    for l1_parent, children in EQUITY_L2_WHITELIST.items():
-
-        if l1_parent not in current_pos_map:
-
-            continue
-
-        if data[l1_parent].loc[latest_date, 'ST_trend'] != 1:
-
-            continue
-
-        for child_t in children:
-
-            if child_t in current_pos_map or any(a['ticker'] == child_t for a in actions):
-
-                continue
-
-            df_c = data[child_t]
-
-            if latest_date not in df_c.index or prev_date not in df_c.index:
-
-                continue
-
-            r_c = df_c.loc[latest_date]
-
-            if r_c['Close'] > r_c['EMA200'] and r_c['ST_trend'] == 1 and df_c.loc[prev_date, 'ST_trend'] == -1:
-
-                if s5fi_val >= S5FI_L2_THRESHOLD:
-
-                    target_val = nav * L2_POSITION_CAP_PCT
-
-                    if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
-
-                        actions.append({
-
-                            "date": date_str, "ticker": child_t, "action": "BUY",
-
-                            "target_val": target_val,
-
-                            "shares": round(target_val / float(r_c['Close']), 2),
-
-                            "price": float(r_c['Close']),
-
-                            "reason": f"L2 Entry ({child_t}): Close > EMA200, ST flipped Bullish (+1), S5FI ({s5fi_val:.1f}%) >= 55%",
-
-                            "layer": "L2"
-
-                        })
-
-                        trend_val += target_val
-
-
-
-    # Non-Equity Trend Layer (GLD, TLT, DBC, BITO) - Exempt from S5FI
-
-    for t in NON_EQUITY_TICKERS:
-
-        if t in current_pos_map or any(a['ticker'] == t for a in actions):
-
-            continue
-
-        df_t = data[t]
-
-        if latest_date not in df_t.index or prev_date not in df_t.index:
-
-            continue
-
-        row = df_t.loc[latest_date]
-
-        prev_trend = df_t.loc[prev_date, 'ST_trend']
-
-
-
-        if row['Close'] > row['EMA200'] and row['ST_trend'] == 1 and prev_trend == -1:
-
-            target_val = nav * SINGLE_POSITION_CAP_PCT
-
-            if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
-
-                actions.append({
-
-                    "date": date_str, "ticker": t, "action": "BUY",
-
-                    "target_val": target_val,
-
-                    "shares": round(target_val / float(row['Close']), 2),
-
-                    "price": float(row['Close']),
-
-                    "reason": f"Non-Equity Entry ({t}): Close > EMA200, ST flipped Bullish (+1) (S5FI exempt)",
-
-                    "layer": "Non-Equity"
-
-                })
-
-                trend_val += target_val
-
-
-
+    actions: List[Dict[str, Any]] = list(exit_actions) + list(entry_actions)
     print(f"Generated {len(actions)} signal(s).")
 
 

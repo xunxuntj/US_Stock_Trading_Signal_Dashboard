@@ -98,13 +98,21 @@ def main():
         sp_tickers = tables_sp[0]['Symbol'].str.replace('.', '-', regex=False).tolist()
         df_sp_close = yf.download(sp_tickers, period="4mo", progress=False)['Close']
         sma50 = df_sp_close.rolling(window=50).mean()
-        s5fi_series = ((df_sp_close > sma50).sum(axis=1) / df_sp_close.notna().sum(axis=1) * 100).dropna()
+        valid_sma_mask = sma50.notna()
+        valid_sma_count = valid_sma_mask.sum(axis=1)
+        above_sma_count = ((df_sp_close > sma50) & valid_sma_mask).sum(axis=1)
+        # Strictly exclude the first 49 SMA50 warmup bars (where valid_sma_count < 200)
+        # so 0.0 warmup rows NEVER overwrite valid historical S5FI records.
+        s5fi_series = (above_sma_count / valid_sma_count.replace(0, pd.NA) * 100.0)
+        s5fi_series = s5fi_series[(valid_sma_count >= 200) & (s5fi_series > 0.0) & (s5fi_series <= 100.0)].dropna()
         if not s5fi_series.empty:
             df_s5fi_new = pd.DataFrame({'Date': pd.to_datetime(s5fi_series.index).tz_localize(None).strftime('%Y-%m-%d'), 'Close': s5fi_series.values})
             s5fi_path = os.path.join(data_dir, "S5FI.csv")
             if os.path.exists(s5fi_path):
                 df_s5fi_old = pd.read_csv(s5fi_path)
                 df_s5fi_old['Date'] = pd.to_datetime(df_s5fi_old['Date']).dt.strftime('%Y-%m-%d')
+                # Drop any previously corrupted <= 0.0 rows from legacy runs when merging
+                df_s5fi_old = df_s5fi_old[pd.to_numeric(df_s5fi_old['Close'], errors='coerce').fillna(0.0) > 0.0]
                 df_s5fi_comb = pd.concat([df_s5fi_old, df_s5fi_new]).drop_duplicates(subset=['Date'], keep='last').sort_values('Date').reset_index(drop=True)
             else:
                 df_s5fi_comb = df_s5fi_new

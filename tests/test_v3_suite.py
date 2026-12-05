@@ -1201,6 +1201,140 @@ class TestV3SystemSuite(unittest.TestCase):
         self.assertEqual(mock_notifier.dispatch_technical_alert.call_count, 1)
         mem_conn.close()
 
+    def test_27_l2_entry_triggers_without_same_day_flip_deadlock(self):
+        from core.sanity.signal_guard import scan_v229_entry_signals
+
+        dates = pd.date_range("2026-01-01", periods=60)
+        latest_dt = dates[-1]
+        # QQQ already held as L1 and bullish for 3 days; QLD also flipped 3 days ago (prev_trend == 1, NOT -1)
+        st_3d = [-1] * 57 + [1, 1, 1]
+        df_qqq = pd.DataFrame({
+            "Close": [500.0 + i * 0.5 for i in range(60)],
+            "EMA200": [480.0] * 60,
+            "ST_trend": st_3d,
+            "ATR": [5.0] * 60,
+        }, index=dates)
+        df_qld = pd.DataFrame({
+            "Close": [90.0 + i * 0.2 for i in range(60)],
+            "EMA200": [85.0] * 60,
+            "ST_trend": st_3d,
+            "ATR": [2.5] * 60,
+        }, index=dates)
+        df_jepq = pd.DataFrame({"Close": [55.0] * 60, "EMA200": [54.0] * 60, "ST_trend": [1] * 60}, index=dates)
+
+        positions_df = pd.DataFrame([
+            {"ticker": "JEPQ", "shares": 1000.0, "cost_basis": 55.0, "layer": "L0", "account": "Charles Schwab (嘉信理财)"},
+            {"ticker": "QQQ", "shares": 20.0, "cost_basis": 500.0, "layer": "L1", "account": "Charles Schwab (嘉信理财)"},
+        ])
+        data_dict = {"QQQ": df_qqq, "QLD": df_qld, "JEPQ": df_jepq}
+
+        # 1. S5FI = 60.0 >= 55.0 -> QLD L2 MUST trigger even though prev_trend == +1
+        actions, _ = scan_v229_entry_signals(positions_df, data_dict, latest_dt, "2026-03-01", s5fi_val=60.0)
+        qld_buys = [a for a in actions if a["ticker"] == "QLD" and a["action"] == "BUY"]
+        self.assertEqual(len(qld_buys), 1)
+        self.assertEqual(qld_buys[0]["layer"], "L2")
+
+        # 2. Boundary: S5FI = 54.9 < 55.0 -> QLD L2 must NOT trigger
+        actions_low_s5fi, _ = scan_v229_entry_signals(positions_df, data_dict, latest_dt, "2026-03-01", s5fi_val=54.9)
+        self.assertEqual([a for a in actions_low_s5fi if a["ticker"] == "QLD"], [])
+
+        # 3. Parent exiting on same day -> QLD L2 must NOT trigger
+        exit_parent = [{"ticker": "QQQ", "action": "SELL", "target_val": 10000.0}]
+        actions_exiting, _ = scan_v229_entry_signals(
+            positions_df, data_dict, latest_dt, "2026-03-01", s5fi_val=65.0, existing_actions=exit_parent
+        )
+        self.assertEqual([a for a in actions_exiting if a["ticker"] == "QLD"], [])
+
+    def test_28_s5fi_data_guard_catches_zero_corruption_and_activates_proxy_fallback(self):
+        from core.sanity.data_guard import (
+            validate_s5fi_integrity,
+            resolve_s5fi_value,
+            check_universe_data_health,
+        )
+
+        dates = pd.date_range("2026-07-01", periods=60)
+        latest_dt = dates[-1]
+        # 1. Corrupted S5FI with all 0.0 (reproducing the 71-day 2026 SMA50 warmup outage)
+        df_s5fi_zero = pd.DataFrame({"Close": [0.0] * 60}, index=dates)
+        ok, issues = validate_s5fi_integrity(df_s5fi_zero, latest_date=latest_dt)
+        self.assertFalse(ok)
+        self.assertTrue(len(issues) >= 1)
+
+        # SPY uptrend (Close > SMA50) -> proxy fallback must return 50.0 (not 0.0!)
+        df_spy_up = pd.DataFrame({"Close": [500.0 + i * 1.0 for i in range(60)]}, index=dates)
+        val_up, src_up, warns_up = resolve_s5fi_value({"SPY": df_spy_up, "S5FI": df_s5fi_zero}, latest_dt)
+        self.assertEqual(val_up, 50.0)
+        self.assertEqual(src_up, "SPY_PROXY_FALLBACK")
+        self.assertTrue(len(warns_up) >= 1)
+
+        # SPY downtrend (Close < SMA50) -> proxy fallback must return 35.0 (keeps gate closed)
+        df_spy_down = pd.DataFrame({"Close": [600.0 - i * 1.0 for i in range(60)]}, index=dates)
+        val_dn, src_dn, _ = resolve_s5fi_value({"SPY": df_spy_down, "S5FI": df_s5fi_zero}, latest_dt)
+        self.assertEqual(val_dn, 35.0)
+        self.assertEqual(src_dn, "SPY_PROXY_FALLBACK")
+
+        # 2. Single-day zero glitch with valid prior bar -> recent valid bar fallback
+        df_s5fi_glitch = pd.DataFrame({"Close": [62.5] * 59 + [0.0]}, index=dates)
+        val_rec, src_rec, _ = resolve_s5fi_value({"SPY": df_spy_up, "S5FI": df_s5fi_glitch}, latest_dt)
+        self.assertAlmostEqual(val_rec, 62.5, places=2)
+        self.assertEqual(src_rec, "S5FI_RECENT_FALLBACK")
+
+        # 3. check_universe_data_health flags S5FI as warning (NOT fatal error blocking exits)
+        report = check_universe_data_health({"SPY": df_spy_up, "S5FI": df_s5fi_zero}, ["SPY"])
+        self.assertTrue(report.is_valid)
+        self.assertTrue(any("S5FI" in w for w in report.warnings))
+
+    def test_29_delayed_entry_confirmation_window_and_capacity_accumulation(self):
+        from core.sanity.signal_guard import (
+            is_within_entry_confirmation_window,
+            scan_v229_entry_signals,
+        )
+
+        dates = pd.date_range("2026-01-01", periods=60)
+        latest_dt = dates[-1]
+
+        # 1. Delayed confirmation D+2 within 1.5x ATR -> MUST allow entry
+        st_d2 = [-1] * 57 + [1, 1, 1]  # Flipped at idx 57; latest is idx 59 (D+2)
+        close_d2 = [100.0] * 57 + [102.0, 103.0, 104.0]  # +2.0 above flip close (0.67x ATR)
+        df_ok = pd.DataFrame({
+            "Close": close_d2, "EMA200": [95.0] * 60, "ST_trend": st_d2, "ATR": [3.0] * 60
+        }, index=dates)
+        elig, d_flip, tag = is_within_entry_confirmation_window(df_ok, latest_dt, window_days=5, max_atr_extension=1.5)
+        self.assertTrue(elig)
+        self.assertEqual(d_flip, 2)
+        self.assertIn("D+2", tag)
+
+        # 2. Delayed confirmation D+2 but overextended (+2.5x ATR) -> MUST block chasing
+        close_chase = [100.0] * 57 + [102.0, 106.0, 109.5]  # +7.5 above flip close (2.5x ATR)
+        df_chase = pd.DataFrame({
+            "Close": close_chase, "EMA200": [95.0] * 60, "ST_trend": st_d2, "ATR": [3.0] * 60
+        }, index=dates)
+        elig_c, _, tag_c = is_within_entry_confirmation_window(df_chase, latest_dt, window_days=5, max_atr_extension=1.5)
+        self.assertFalse(elig_c)
+        self.assertIn("overextended_atr", tag_c)
+
+        # 3. Outside 5-day window (flipped D+6 ago) -> MUST block
+        st_old = [-1] * 53 + [1] * 7
+        df_old = pd.DataFrame({
+            "Close": [102.0] * 60, "EMA200": [95.0] * 60, "ST_trend": st_old, "ATR": [3.0] * 60
+        }, index=dates)
+        elig_o, _, tag_o = is_within_entry_confirmation_window(df_old, latest_dt, window_days=5, max_atr_extension=1.5)
+        self.assertFalse(elig_o)
+        self.assertEqual(tag_o, "outside_flip_window")
+
+        # 4. Capacity accumulation: 7 simultaneous 10% signals must cap at 5 (50% <= 55% MAX_TREND_CAPACITY_PCT)
+        st_flip_today = [-1] * 59 + [1]
+        df_flip = pd.DataFrame({
+            "Close": [100.0] * 60, "EMA200": [90.0] * 60, "ST_trend": st_flip_today, "ATR": [2.0] * 60
+        }, index=dates)
+        data_all = {t: df_flip.copy() for t in ["SPY", "QQQ", "SOXX", "GLD", "TLT", "DBC", "BITO", "JEPQ"]}
+        pos_empty = pd.DataFrame([
+            {"ticker": "JEPQ", "shares": 1000.0, "cost_basis": 100.0, "layer": "L0", "account": "Charles Schwab (嘉信理财)"}
+        ])
+        buys, _ = scan_v229_entry_signals(pos_empty, data_all, latest_dt, "2026-03-01", s5fi_val=60.0)
+        self.assertEqual(len(buys), 5)
+        self.assertAlmostEqual(sum(b["target_val"] for b in buys), 50000.0, places=2)
+
 if __name__ == "__main__":
 
     unittest.main()

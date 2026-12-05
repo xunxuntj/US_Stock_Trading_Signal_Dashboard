@@ -9,8 +9,12 @@ from config import (
     SINGLE_POSITION_CAP_PCT, L2_POSITION_CAP_PCT
 )
 from database import get_positions, get_connection
-from core.sanity.data_guard import validate_dataframe_integrity
-from core.sanity.signal_guard import exhaustive_scan_trend_exits, get_canonical_layer
+from core.sanity.data_guard import validate_dataframe_integrity, resolve_s5fi_value
+from core.sanity.signal_guard import (
+    exhaustive_scan_trend_exits,
+    aggregate_positions_by_ticker,
+    scan_v229_entry_signals,
+)
 
 def ensure_latest_market_data():
     """ Automatically check if local data CSVs are stale and fetch latest daily bars silently """
@@ -77,106 +81,29 @@ def generate_v229_signals():
 
     spy_df = data["SPY"]
     latest_date = spy_df.index[-1]
-    prev_date = spy_df.index[-2] if len(spy_df) >= 2 else latest_date
-    
     date_str = datetime.date.today().strftime("%Y-%m-%d")
-    
-    current_prices = {t: data[t].loc[latest_date, 'Close'] for t in data if latest_date in data[t].index}
-    if "S5FI" in data and not data["S5FI"].empty:
-        if latest_date in data["S5FI"].index:
-            s5fi_val = float(data["S5FI"].loc[latest_date, "Close"])
-        else:
-            s5fi_val = float(data["S5FI"]["Close"].iloc[-1])
-    else:
-        s5fi_val = 50.0
-    
-    positions_df = get_positions()
-    current_positions = {}
-    if not positions_df.empty:
-        for _, row in positions_df.iterrows():
-            tk = str(row['ticker']).upper().strip()
-            sh = float(row.get('shares', 0.0) or 0.0)
-            if tk not in current_positions:
-                current_positions[tk] = dict(row)
-                current_positions[tk]['shares'] = sh
-                current_positions[tk]['layer'] = get_canonical_layer(tk, row.get('layer'))
-            else:
-                current_positions[tk]['shares'] += sh
 
+    # Fail-safe S5FI breadth resolution (guards against zero/corrupted breadth bars)
+    s5fi_val, _s5fi_src, s5fi_warnings = resolve_s5fi_value(data, latest_date)
+    if s5fi_warnings:
+        print(f"⚠️ S5FI Breadth Guard Warnings: {s5fi_warnings}")
+
+    positions_df = get_positions()
+    current_positions = aggregate_positions_by_ticker(positions_df)
     agg_pos_df = pd.DataFrame(list(current_positions.values())) if current_positions else pd.DataFrame()
 
     # 1. Exit Checks via unified Signal Guard (single source of truth with run_v3_scan.py)
-    actions, _exit_warnings = exhaustive_scan_trend_exits(agg_pos_df, data, latest_date, date_str)
-                
-    # Calculate Current NAV & Active Trend Capacity
-    trend_val = sum(pos['shares'] * current_prices[pos['ticker']] for t, pos in current_positions.items() if pos['layer'] not in ['L0', 'SGOV'] and pos['ticker'] in current_prices)
-    jepq_val = current_positions['JEPQ']['shares'] * current_prices['JEPQ'] if 'JEPQ' in current_positions else 0.0
-    sgov_val = current_positions['SGOV']['shares'] * current_prices['SGOV'] if 'SGOV' in current_positions else 0.0
-    nav = trend_val + jepq_val + sgov_val
-    if nav <= 0:
-        nav = 100000.0
-        
-    # 2. Entry Checks
-    # Equity L1
-    for t in EQUITY_L1_TICKERS:
-        if t not in data or t in current_positions or any(a['ticker'] == t for a in actions):
-            continue
-        df_t = data[t]
-        if latest_date not in df_t.index or prev_date not in df_t.index:
-            continue
-        row = df_t.loc[latest_date]
-        prev_trend = df_t.loc[prev_date, 'ST_trend']
-        
-        if row['Close'] > row['EMA200'] and row['ST_trend'] == 1 and prev_trend == -1:
-            if s5fi_val >= S5FI_L1_THRESHOLD:
-                target_val = nav * SINGLE_POSITION_CAP_PCT
-                if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
-                    actions.append({
-                        "date": date_str, "ticker": t, "action": "BUY",
-                        "target_val": target_val,
-                        "reason": f"L1 Entry ({t}): Price > EMA200, ST flipped Bullish (+1), S5FI ({s5fi_val:.1f}%) >= 45%",
-                        "layer": "L1"
-                    })
-                    
-    # Equity L2
-    for l1_t in EQUITY_L1_TICKERS:
-        if l1_t not in data or l1_t not in current_positions or current_positions[l1_t]['layer'] not in ['L1', 'TREND']:
-            continue
-        if latest_date not in data[l1_t].index or data[l1_t].loc[latest_date, 'ST_trend'] != 1:
-            continue
-        for l2_t in EQUITY_L2_WHITELIST[l1_t]:
-            if l2_t not in data or l2_t in current_positions or any(a['ticker'] == l2_t for a in actions):
-                continue
-            if latest_date not in data[l2_t].index:
-                continue
-            if data[l2_t].loc[latest_date, 'ST_trend'] == 1 and s5fi_val >= S5FI_L2_THRESHOLD:
-                target_val = nav * L2_POSITION_CAP_PCT
-                if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
-                    actions.append({
-                        "date": date_str, "ticker": l2_t, "action": "BUY",
-                        "target_val": target_val,
-                        "reason": f"L2 Entry ({l2_t}): Parent L1 ({l1_t}) Bullish, ST Bullish (+1), S5FI ({s5fi_val:.1f}%) >= 55%",
-                        "layer": "L2"
-                    })
-                    
-    # Non-Equity L1
-    for t in NON_EQUITY_TICKERS:
-        if t not in data or t in current_positions or any(a['ticker'] == t for a in actions):
-            continue
-        df_t = data[t]
-        if latest_date not in df_t.index or prev_date not in df_t.index:
-            continue
-        row = df_t.loc[latest_date]
-        prev_trend = df_t.loc[prev_date, 'ST_trend']
-        
-        if row['Close'] > row['EMA200'] and row['ST_trend'] == 1 and prev_trend == -1:
-            target_val = nav * SINGLE_POSITION_CAP_PCT
-            if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
-                actions.append({
-                    "date": date_str, "ticker": t, "action": "BUY",
-                    "target_val": target_val,
-                    "reason": f"Non-Equity Entry ({t}): Price > EMA200, ST flipped Bullish (+1) (S5FI Exempt)",
-                    "layer": "Non-Equity"
-                })
+    exit_actions, _exit_warnings = exhaustive_scan_trend_exits(agg_pos_df, data, latest_date, date_str)
+
+    # 2. Entry Checks via unified Signal Guard (single source of truth with run_v3_scan.py)
+    entry_actions, nav = scan_v229_entry_signals(
+        agg_pos_df,
+        data,
+        latest_date,
+        date_str,
+        s5fi_val,
+        existing_actions=exit_actions,
+    )
+    actions = list(exit_actions) + list(entry_actions)
 
     return date_str, nav, s5fi_val, actions

@@ -13,7 +13,10 @@ from typing import Dict, List, Optional, Tuple, Any
 import pandas as pd
 from config import (
     EQUITY_L1_TICKERS, EQUITY_L2_WHITELIST, NON_EQUITY_TICKERS,
-    BASE_TICKERS, DB_PATH
+    BASE_TICKERS, DB_PATH, INITIAL_CAPITAL,
+    S5FI_L1_THRESHOLD, S5FI_L2_THRESHOLD, MAX_TREND_CAPACITY_PCT,
+    SINGLE_POSITION_CAP_PCT, L2_POSITION_CAP_PCT,
+    ENTRY_CONFIRM_WINDOW_DAYS, ENTRY_MAX_ATR_EXTENSION,
 )
 
 # Canonical Layer Mapping based on Strategy Execution Card
@@ -202,3 +205,259 @@ def exhaustive_scan_trend_exits(
                 })
 
     return actions, warnings
+
+
+def aggregate_positions_by_ticker(positions_df: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
+    """
+    Aggregate multi-account positions by normalized ticker symbol and canonical layer.
+    Prevents overwrite bugs when the same ticker (e.g. JEPQ, SGOV, SOXX) is held
+    across multiple broker accounts (Tiger Consolidated + Charles Schwab).
+    """
+    aggregated: Dict[str, Dict[str, Any]] = {}
+    if positions_df is None or positions_df.empty:
+        return aggregated
+
+    for _, row in positions_df.iterrows():
+        tk = str(row["ticker"]).upper().strip()
+        sh = float(row.get("shares", 0.0) or 0.0)
+        if sh <= 0.0001:
+            continue
+        if tk not in aggregated:
+            entry = dict(row)
+            entry["ticker"] = tk
+            entry["shares"] = sh
+            entry["layer"] = get_canonical_layer(tk, row.get("layer"))
+            aggregated[tk] = entry
+        else:
+            aggregated[tk]["shares"] += sh
+
+    return aggregated
+
+
+def is_within_entry_confirmation_window(
+    df_t: pd.DataFrame,
+    latest_date: Any,
+    window_days: int = ENTRY_CONFIRM_WINDOW_DAYS,
+    max_atr_extension: float = ENTRY_MAX_ATR_EXTENSION,
+) -> Tuple[bool, int, str]:
+    """
+    Determine whether a ticker satisfies the SuperTrend(10,3) bullish flip + EMA200 entry
+    within a configurable delayed confirmation window (`window_days` trading bars).
+
+    Fixes the single-day flip trap: if ST flipped (-1 -> +1) 1..(window_days-1) bars ago
+    while S5FI or EMA200 was temporarily below threshold, and both now clear without price
+    having overextended > `max_atr_extension` * ATR above the flip-day close, entry is allowed.
+
+    Returns (is_eligible, days_since_flip, detail_tag).
+    """
+    if df_t is None or df_t.empty or latest_date not in df_t.index:
+        return False, -1, "missing_date"
+
+    loc = df_t.index.get_loc(latest_date)
+    if isinstance(loc, slice):
+        loc = loc.stop - 1
+    elif hasattr(loc, "__len__"):
+        # Boolean mask or array of matching positions
+        matches = [i for i, flag in enumerate(loc) if flag] if getattr(loc, "dtype", None) == bool else list(loc)
+        if not matches:
+            return False, -1, "missing_date"
+        loc = int(matches[-1])
+    else:
+        loc = int(loc)
+
+    if loc < 1:
+        return False, -1, "insufficient_history"
+
+    cur_row = df_t.iloc[loc]
+    close_now = float(cur_row["Close"])
+    ema_now = float(cur_row["EMA200"]) if "EMA200" in df_t.columns and pd.notna(cur_row["EMA200"]) else None
+    st_now = int(cur_row["ST_trend"]) if "ST_trend" in df_t.columns and pd.notna(cur_row["ST_trend"]) else -1
+
+    if st_now != 1:
+        return False, -1, "st_bearish"
+    if ema_now is not None and close_now <= ema_now:
+        return False, -1, "below_ema200"
+
+    # Walk backwards up to window_days bars to locate the exact (-1 -> +1) flip bar
+    max_lookback = max(1, int(window_days))
+    flip_loc = None
+    for offset in range(0, min(max_lookback, loc)):
+        idx_i = loc - offset
+        st_i = int(df_t.iloc[idx_i]["ST_trend"])
+        st_prev = int(df_t.iloc[idx_i - 1]["ST_trend"])
+        if st_i != 1:
+            # Trend was not continuously bullish up to latest_date
+            break
+        if st_prev == -1:
+            flip_loc = idx_i
+            break
+
+    if flip_loc is None:
+        return False, -1, "outside_flip_window"
+
+    days_since_flip = loc - flip_loc
+    if days_since_flip == 0:
+        return True, 0, "exact_flip"
+
+    # Anti-chase guard for delayed confirmations (days_since_flip >= 1)
+    flip_close = float(df_t.iloc[flip_loc]["Close"])
+    price_extension = close_now - flip_close
+    if price_extension > 0:
+        if "ATR" in df_t.columns and pd.notna(cur_row.get("ATR")) and float(cur_row["ATR"]) > 0:
+            atr_now = float(cur_row["ATR"])
+            if price_extension > max_atr_extension * atr_now:
+                return False, days_since_flip, f"overextended_atr({price_extension/atr_now:.2f}x)"
+        else:
+            # Fallback anti-chase cap (5% above flip close) when ATR column is absent
+            if flip_close > 0 and (price_extension / flip_close) > 0.05:
+                return False, days_since_flip, f"overextended_pct({price_extension/flip_close*100:.1f}%)"
+
+    return True, days_since_flip, f"delayed_confirm_D+{days_since_flip}"
+
+
+def scan_v229_entry_signals(
+    positions_df: pd.DataFrame,
+    data_dict: Dict[str, pd.DataFrame],
+    latest_date: Any,
+    date_str: str,
+    s5fi_val: float,
+    existing_actions: Optional[List[Dict[str, Any]]] = None,
+    cash_balance: float = 0.0,
+    window_days: int = ENTRY_CONFIRM_WINDOW_DAYS,
+    max_atr_extension: float = ENTRY_MAX_ATR_EXTENSION,
+) -> Tuple[List[Dict[str, Any]], float]:
+    """
+    Single-source-of-truth v2.29 entry signal scanner shared by both `run_v3_scan.py`
+    and `signal_engine.py`.
+
+    Guarantees:
+    1. Multi-account positions are aggregated before sizing and ownership checks.
+    2. L1 and Non-Equity entries support delayed confirmation within `window_days`
+       (with ATR anti-chase guard) so signals aren't permanently lost when S5FI/EMA200
+       clears 1-4 days after the SuperTrend flip.
+    3. L2 entries (e.g. QLD under QQQ) strictly follow the execution card: parent L1
+       held & bullish (`ST_trend == 1`), child `ST_trend == 1`, and `S5FI >= 55%`
+       (NO erroneous `prev_trend == -1` deadlock).
+    4. Every generated BUY increments `trend_val` so multi-signal days never breach
+       `MAX_TREND_CAPACITY_PCT` (55% NAV).
+    """
+    actions: List[Dict[str, Any]] = []
+    prior_actions = list(existing_actions or [])
+    blocked_tickers = {a["ticker"] for a in prior_actions}
+    exiting_tickers = {a["ticker"] for a in prior_actions if a.get("action") == "SELL"}
+
+    current_positions = aggregate_positions_by_ticker(positions_df)
+    current_prices = {
+        t: float(df.loc[latest_date, "Close"])
+        for t, df in data_dict.items()
+        if t != "S5FI" and df is not None and not df.empty and latest_date in df.index
+    }
+
+    trend_val = sum(
+        pos["shares"] * current_prices[t]
+        for t, pos in current_positions.items()
+        if pos["layer"] not in EXEMPT_EXIT_LAYERS and t in current_prices
+    )
+    jepq_val = current_positions["JEPQ"]["shares"] * current_prices["JEPQ"] if "JEPQ" in current_positions and "JEPQ" in current_prices else 0.0
+    sgov_val = current_positions["SGOV"]["shares"] * current_prices["SGOV"] if "SGOV" in current_positions and "SGOV" in current_prices else 0.0
+    safe_cash = max(0.0, float(cash_balance or 0.0))
+    nav = trend_val + jepq_val + sgov_val + safe_cash
+    if nav <= 0:
+        nav = INITIAL_CAPITAL
+
+    def _already_planned_or_held(ticker: str) -> bool:
+        return (
+            ticker in current_positions
+            or ticker in blocked_tickers
+            or any(a["ticker"] == ticker for a in actions)
+        )
+
+    # 1. Equity L1 Entries (SPY, QQQ, SOXX)
+    for t in EQUITY_L1_TICKERS:
+        if t not in data_dict or _already_planned_or_held(t):
+            continue
+        df_t = data_dict[t]
+        eligible, days_since_flip, tag = is_within_entry_confirmation_window(
+            df_t, latest_date, window_days=window_days, max_atr_extension=max_atr_extension
+        )
+        if not eligible:
+            continue
+        if s5fi_val >= S5FI_L1_THRESHOLD:
+            target_val = nav * SINGLE_POSITION_CAP_PCT
+            if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
+                price = float(df_t.loc[latest_date, "Close"])
+                confirm_note = "ST flipped Bullish (+1)" if days_since_flip == 0 else f"ST Bullish confirmed (D+{days_since_flip} window)"
+                actions.append({
+                    "date": date_str,
+                    "ticker": t,
+                    "action": "BUY",
+                    "target_val": target_val,
+                    "shares": round(target_val / price, 2) if price > 0 else 0.0,
+                    "price": price,
+                    "reason": f"L1 Entry ({t}): Price > EMA200, {confirm_note}, S5FI ({s5fi_val:.1f}%) >= {S5FI_L1_THRESHOLD:.0f}%",
+                    "layer": "L1",
+                })
+                trend_val += target_val
+
+    # 2. Equity L2 Entries (Execution Card: Parent L1 held & bullish, Child ST == +1, S5FI >= 55%)
+    for l1_parent, children in EQUITY_L2_WHITELIST.items():
+        if l1_parent not in data_dict or l1_parent not in current_positions:
+            continue
+        if l1_parent in exiting_tickers:
+            continue
+        if current_positions[l1_parent]["layer"] not in ["L1", "TREND"]:
+            continue
+        df_parent = data_dict[l1_parent]
+        if latest_date not in df_parent.index or int(df_parent.loc[latest_date, "ST_trend"]) != 1:
+            continue
+
+        for child_t in children:
+            if child_t not in data_dict or _already_planned_or_held(child_t):
+                continue
+            df_c = data_dict[child_t]
+            if latest_date not in df_c.index:
+                continue
+            r_c = df_c.loc[latest_date]
+            if int(r_c["ST_trend"]) == 1 and s5fi_val >= S5FI_L2_THRESHOLD:
+                target_val = nav * L2_POSITION_CAP_PCT
+                if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
+                    price = float(r_c["Close"])
+                    actions.append({
+                        "date": date_str,
+                        "ticker": child_t,
+                        "action": "BUY",
+                        "target_val": target_val,
+                        "shares": round(target_val / price, 2) if price > 0 else 0.0,
+                        "price": price,
+                        "reason": f"L2 Entry ({child_t}): Parent L1 ({l1_parent}) Bullish, ST Bullish (+1), S5FI ({s5fi_val:.1f}%) >= {S5FI_L2_THRESHOLD:.0f}%",
+                        "layer": "L2",
+                    })
+                    trend_val += target_val
+
+    # 3. Non-Equity Trend Layer (GLD, TLT, DBC, BITO) - Exempt from S5FI
+    for t in NON_EQUITY_TICKERS:
+        if t not in data_dict or _already_planned_or_held(t):
+            continue
+        df_t = data_dict[t]
+        eligible, days_since_flip, tag = is_within_entry_confirmation_window(
+            df_t, latest_date, window_days=window_days, max_atr_extension=max_atr_extension
+        )
+        if not eligible:
+            continue
+        target_val = nav * SINGLE_POSITION_CAP_PCT
+        if trend_val + target_val <= nav * MAX_TREND_CAPACITY_PCT:
+            price = float(df_t.loc[latest_date, "Close"])
+            confirm_note = "ST flipped Bullish (+1)" if days_since_flip == 0 else f"ST Bullish confirmed (D+{days_since_flip} window)"
+            actions.append({
+                "date": date_str,
+                "ticker": t,
+                "action": "BUY",
+                "target_val": target_val,
+                "shares": round(target_val / price, 2) if price > 0 else 0.0,
+                "price": price,
+                "reason": f"Non-Equity Entry ({t}): Price > EMA200, {confirm_note} (S5FI Exempt)",
+                "layer": "Non-Equity",
+            })
+            trend_val += target_val
+
+    return actions, nav
