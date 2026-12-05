@@ -1,1 +1,1 @@
-"""Modular UI package for the v2.29 Quantitative Execution Console."""
+"""Modular UI package for the v2.30 Quantitative Execution Console."""

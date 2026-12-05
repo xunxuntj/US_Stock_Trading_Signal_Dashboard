@@ -16,22 +16,27 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from ui.helpers import clean_account_label, get_app_secret
+from ui.helpers import clean_account_label, get_app_secret, compute_v230_regime_snapshot
 from ui.styles import inject_global_terminal_styles
 from ui.poster import build_mobile_poster_html
+from config import (
+    STRATEGY_VERSION, DATA_DIR, INITIAL_CAPITAL, STRATEGY_START_DATE, STRATEGY_BASE_CAPITAL,
+    JEPQ_TARGET_PCT, JEPQ_BEAR_TARGET_PCT, JEPQ_REBALANCE_BAND_PCT, SGOV_TARGET_PCT,
+    MAX_TREND_CAPACITY_PCT, SINGLE_POSITION_CAP_PCT, L2_POSITION_CAP_PCT,
+    ATR_RISK_BUDGET_PCT, MIN_TREND_POSITION_PCT, S5FI_L1_THRESHOLD, S5FI_L2_THRESHOLD,
+    ENTRY_CONFIRM_WINDOW_DAYS, ENTRY_MAX_ATR_EXTENSION,
+)
 
 # Admin authorization SHA-256 hash (configure ADMIN_PWD_HASH in Streamlit Secrets / env to rotate)
 _DEFAULT_ADMIN_PWD_HASH = "3524c12e3f2ac91563a82dedde6816f0310b9c543dcbc0dac383220069e2c2d9"
 
 # Streamlit Page Config
 st.set_page_config(
-    page_title="v2.29 投资组合与量化执行终端",
+    page_title=f"{STRATEGY_VERSION} 投资组合与量化执行终端",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded"
 )
-
-from config import DATA_DIR, INITIAL_CAPITAL, STRATEGY_START_DATE, STRATEGY_BASE_CAPITAL
 
 try:
     import database
@@ -115,21 +120,28 @@ from notifier import format_telegram_card
 # Institutional Dark Terminal Design System (extracted to ui/styles.py)
 inject_global_terminal_styles(st)
 
-# App Header (Institutional Quantitative Terminal)
-st.markdown("""
-<div style="padding-bottom: 16px; border-bottom: 1px solid #1E293B; margin-bottom: 20px;">
-    <div style="display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap; gap: 12px;">
+# App Header (Institutional Quantitative Terminal · v2.30 C5)
+_ver_upper = STRATEGY_VERSION.upper()
+st.markdown(f"""
+<div class="terminal-hero">
+    <div class="terminal-hero-top">
         <div>
-            <div style="font-size: 0.72rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: #38BDF8; margin-bottom: 4px;">QUANTITATIVE EXECUTION & RISK PLATFORM · V2.29</div>
-            <div style="font-size: 1.85rem; font-weight: 700; color: #F8FAFC; letter-spacing: -0.025em; line-height: 1.15;">v2.29 投资组合与量化执行终端 (v2.29 Execution Console)</div>
+            <div class="terminal-eyebrow-row">
+                <span class="terminal-eyebrow">QUANTITATIVE EXECUTION &amp; RISK PLATFORM</span>
+                <span class="version-pill">● {_ver_upper} · C5 ENGINE</span>
+            </div>
+            <div class="terminal-title">{STRATEGY_VERSION} 投资组合与量化执行终端</div>
         </div>
-        <div style="text-align: right;">
-            <div style="font-size: 0.85rem; font-weight: 600; color: #F8FAFC;">多券商统一对账托管 (Multi-Broker Consolidated)</div>
-            <div style="font-size: 0.75rem; color: #94A3B8; font-feature-settings: 'tnum' 1;">老虎综合账户 · 老虎环球账户 · 嘉信理财 Charles Schwab</div>
+        <div class="terminal-meta-right">
+            <div style="font-size: 0.86rem; font-weight: 600; color: #F8FAFC;">多券商统一对账托管 (Multi-Broker Consolidated)</div>
+            <div style="font-size: 0.75rem; color: #94A3B8; font-variant-numeric: tabular-nums;">Charles Schwab 嘉信理财 · 老虎综合账户 · 老虎环球账户</div>
         </div>
     </div>
-    <div style="font-size: 0.84rem; color: #94A3B8; margin-top: 10px; line-height: 1.5;">
-        资产配置结构：60% JEPQ 高股息底仓 + 40% SGOV 闲置贴息储备 + 55% 跨资产趋势容量 (标的阵列: SPY, QQQ, SOXX, QLD, GLD, TLT, DBC, BITO)
+    <div class="terminal-spec-bar">
+        <span class="spec-chip">🛡️ <strong>L0 底仓 JEPQ</strong> 常态 {JEPQ_TARGET_PCT*100:.0f}% / 深熊降档 {JEPQ_BEAR_TARGET_PCT*100:.0f}%</span>
+        <span class="spec-chip">💵 <strong>SGOV 现金池</strong> 40%~75% 动态贴息储备</span>
+        <span class="spec-chip">📐 <strong>ATR 只缩高波</strong> 单笔风险 {ATR_RISK_BUDGET_PCT*100:.1f}% NAV · 上限 {SINGLE_POSITION_CAP_PCT*100:.0f}%/{L2_POSITION_CAP_PCT*100:.0f}%</span>
+        <span class="spec-chip">⏱️ <strong>延迟确认</strong> D+{ENTRY_CONFIRM_WINDOW_DAYS} 窗口 (≤{ENTRY_MAX_ATR_EXTENSION:.1f}×ATR) · 趋势总上限 {MAX_TREND_CAPACITY_PCT*100:.0f}%</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -552,19 +564,90 @@ else:
     strat_pos_df = pd.DataFrame()
     non_strat_pos_df = pd.DataFrame()
 
+# 0. v2.30 (C5) Live Regime & Risk Telemetry Strip
+_regime_snap = compute_v230_regime_snapshot(DATA_DIR)
+_is_bear_def = bool(_regime_snap.get("bear_defense", False))
+_regime_status = _regime_snap.get("status", "UNKNOWN")
+if _regime_status == "BEAR_DEFENSE":
+    _l0_badge = '<span class="badge-subtle badge-amber">🛡️ 深熊降档模式</span>'
+    _l0_accent = "#FBBF24"
+    _l0_title = f"JEPQ 目标 {JEPQ_BEAR_TARGET_PCT*100:.0f}% / SGOV {(1-JEPQ_BEAR_TARGET_PCT)*100:.0f}%"
+elif _regime_status == "NORMAL":
+    _l0_badge = '<span class="badge-subtle badge-emerald">● 常态复利模式</span>'
+    _l0_accent = "#34D399"
+    _l0_title = f"JEPQ 目标 {JEPQ_TARGET_PCT*100:.0f}% / SGOV {(1-JEPQ_TARGET_PCT)*100:.0f}%"
+else:
+    _l0_badge = '<span class="badge-subtle badge-slate">○ 行情待同步</span>'
+    _l0_accent = "#94A3B8"
+    _l0_title = f"默认 {JEPQ_TARGET_PCT*100:.0f}% / {(1-JEPQ_TARGET_PCT)*100:.0f}%"
+
+if _regime_snap.get("qqq_close") is not None and _regime_snap.get("qqq_ema200") is not None:
+    _qqq_rel = "高于" if _regime_snap["qqq_close"] >= _regime_snap["qqq_ema200"] else "低于"
+    _qqq_st_txt = "多头 (+1)" if _regime_snap.get("qqq_st") == 1 else "空头 (-1)"
+    _l0_sub = f"QQQ ${_regime_snap['qqq_close']:.2f} ({_qqq_rel} EMA200 ${_regime_snap['qqq_ema200']:.2f}) · ST {_qqq_st_txt}"
+else:
+    _l0_sub = f"±{JEPQ_REBALANCE_BAND_PCT*100:.0f}% 防抖带宽 · QQQ 触发判定"
+
+_l1_gate_ok = s5fi_val >= S5FI_L1_THRESHOLD
+_l2_gate_ok = s5fi_val >= S5FI_L2_THRESHOLD
+_s5fi_accent = "#34D399" if _l2_gate_ok else ("#FBBF24" if _l1_gate_ok else "#FB7185")
+_s5fi_gate_txt = f"L1(≥{S5FI_L1_THRESHOLD:.0f}%) {'✅ 放行' if _l1_gate_ok else '🔒 锁定'} · L2(≥{S5FI_L2_THRESHOLD:.0f}%) {'✅ 放行' if _l2_gate_ok else '🔒 锁定'}"
+
+st.markdown(f"""
+<div class="regime-strip-grid">
+    <div class="regime-card" style="border-top: 2px solid {_l0_accent};">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="regime-card-label">L0 深熊降档闸门</span>
+            {_l0_badge}
+        </div>
+        <div class="regime-card-value">{_l0_title}</div>
+        <div class="regime-card-sub">{_l0_sub}</div>
+    </div>
+    <div class="regime-card" style="border-top: 2px solid {_s5fi_accent};">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="regime-card-label">S5FI 宏观宽度闸门</span>
+            <span class="badge-subtle {'badge-emerald' if _l2_gate_ok else ('badge-amber' if _l1_gate_ok else 'badge-rose')}">{s5fi_val:.1f}%</span>
+        </div>
+        <div class="regime-card-value">{_s5fi_gate_txt}</div>
+        <div class="regime-card-sub">跨资产 (GLD/TLT/DBC/BITO) 豁免 S5FI 限制</div>
+    </div>
+    <div class="regime-card" style="border-top: 2px solid #38BDF8;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="regime-card-label">ATR 只缩高波定仓</span>
+            <span class="badge-subtle badge-blue">SHRINK-ONLY</span>
+        </div>
+        <div class="regime-card-value">单笔风险 {ATR_RISK_BUDGET_PCT*100:.1f}% NAV</div>
+        <div class="regime-card-sub">上限 L1 {SINGLE_POSITION_CAP_PCT*100:.0f}% / L2 {L2_POSITION_CAP_PCT*100:.0f}% · 极高波保底 {MIN_TREND_POSITION_PCT*100:.0f}%</div>
+    </div>
+    <div class="regime-card" style="border-top: 2px solid #818CF8;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <span class="regime-card-label">延迟确认窗口</span>
+            <span class="badge-subtle badge-slate">D+{ENTRY_CONFIRM_WINDOW_DAYS}</span>
+        </div>
+        <div class="regime-card-value">追高上限 ≤ {ENTRY_MAX_ATR_EXTENSION:.1f} × ATR</div>
+        <div class="regime-card-sub">ST 翻多后 1–4 日内宽度/均线补齐可自动补入</div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
 # 1. Show Today's Actionable Signals FIRST (At-a-glance decision banner)
 if actions:
     action_items_html = ""
     for idx, act in enumerate(actions, 1):
         is_buy = (act['action'] == 'BUY')
-        action_tag = "[BUY 买入建仓]" if is_buy else "[SELL 卖出平仓]"
+        is_l0_regime = (act.get('layer') == 'L0_REGIME')
+        if is_l0_regime:
+            action_tag = "[L0 常态恢复买入]" if is_buy else "[L0 深熊降档减仓]"
+            funding_info = "(资金来源: 由 SGOV 贴息池恢复 JEPQ 至 60%)" if is_buy else "(变现资金泊入 SGOV 贴息池，JEPQ 降至 25%)"
+        else:
+            action_tag = "[BUY 买入建仓]" if is_buy else "[SELL 卖出平仓]"
+            funding_info = "(资金来源: 优先变现 SGOV 贴息储备)" if is_buy else "(变现资金自动归集至 SGOV 贴息储备)"
         action_bg = "rgba(16, 185, 129, 0.08)" if is_buy else "rgba(244, 63, 94, 0.08)"
         action_border = "rgba(16, 185, 129, 0.3)" if is_buy else "rgba(244, 63, 94, 0.3)"
-        badge_color = "#34D399" if is_buy else "#F43F5E"
-        funding_info = "(资金来源: 优先变现 SGOV 贴息储备)" if is_buy else "(变现资金自动归集至 SGOV 贴息储备)"
-        target_broker = "老虎证券 - 综合账户 / Charles Schwab"
+        badge_color = "#34D399" if is_buy else "#FB7185"
+        target_broker = "Charles Schwab (嘉信理财)"
         
-        item_str = f'<div style="background: {action_bg}; border: 1px solid {action_border}; padding: 12px 14px; border-radius: 6px; margin-bottom: 10px;"><div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.06); padding-bottom: 6px; margin-bottom: 6px;"><span style="font-size: 0.95rem; font-weight: 700; color: {badge_color};">指令 {idx}: {action_tag} {act["ticker"]}</span><span style="font-size: 0.88rem; font-weight: 600; color: #FBBF24; background: rgba(0,0,0,0.3); padding: 2px 8px; border-radius: 4px; font-variant-numeric: tabular-nums;">目标金额: ${act["target_val"]:,.2f}</span></div><div style="font-size: 0.82rem; color: #CBD5E1; margin-bottom: 4px;"><strong>执行路径:</strong> {funding_info} | <strong>执行账户:</strong> {target_broker}</div><div style="font-size: 0.78rem; color: #94A3B8; background: rgba(0,0,0,0.2); padding: 5px 8px; border-radius: 4px;"><strong>逻辑说明:</strong> {act["reason"]}</div></div>'
+        item_str = f'<div style="background: {action_bg}; border: 1px solid {action_border}; padding: 12px 14px; border-radius: 8px; margin-bottom: 10px;"><div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.06); padding-bottom: 6px; margin-bottom: 6px;"><span style="font-size: 0.95rem; font-weight: 700; color: {badge_color};">指令 {idx}: {action_tag} {act["ticker"]}</span><span style="font-size: 0.88rem; font-weight: 600; color: #FBBF24; background: rgba(0,0,0,0.3); padding: 2px 8px; border-radius: 4px; font-variant-numeric: tabular-nums;">目标金额: ${act["target_val"]:,.2f}</span></div><div style="font-size: 0.82rem; color: #CBD5E1; margin-bottom: 4px;"><strong>执行路径:</strong> {funding_info} | <strong>执行账户:</strong> {target_broker}</div><div style="font-size: 0.78rem; color: #94A3B8; background: rgba(0,0,0,0.2); padding: 5px 8px; border-radius: 4px;"><strong>逻辑说明:</strong> {act["reason"]}</div></div>'
         action_items_html += item_str + "\n"
 
     command_center_html = f'<div style="background: #111827; border: 1px solid #F59E0B; border-radius: 8px; padding: 16px 18px; color: #F8FAFC; margin-bottom: 14px;"><div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; border-bottom: 1px solid #1E293B; padding-bottom: 10px;"><span style="font-size: 1.05rem; font-weight: 700; color: #FBBF24;">🚨 待执行交易信号 ({len(actions)} 项触发)</span><span class="badge-subtle badge-amber">请在券商终端确认执行</span></div>{action_items_html}</div>'
@@ -579,14 +662,15 @@ if actions:
     with col_b:
         st.info("提示：在券商终端下单成交后，系统将于盘后自动拉取 API 成交记录完成对账与核销。")
 else:
-    command_no_signal_html = f'<div style="background:#111827;border:1px solid #1E293B;border-left:3px solid #10B981;border-radius:6px;padding:14px 18px;color:#F8FAFC;margin-bottom:14px;"><div style="font-size:0.98rem;font-weight:700;color:#F8FAFC;margin-bottom:4px;">🟢 今日 ({date_str}) 全盘无新调仓信号 · S5FI 市场宽度为 <span style="color:#38BDF8;font-weight:600;font-variant-numeric:tabular-nums;">{s5fi_val:.1f}%</span> (常态运行区间)</div><div style="font-size:0.82rem;color:#94A3B8;">组合运行状态：高股息底仓与贴息流动性正常运作，跨资产趋势全天候自动扫描监控中。</div></div>'
+    _regime_banner_note = "深熊降档防守区间" if _is_bear_def else "常态运行区间"
+    command_no_signal_html = f'<div style="background:#111827;border:1px solid #1E293B;border-left:3px solid #10B981;border-radius:8px;padding:14px 18px;color:#F8FAFC;margin-bottom:14px;"><div style="font-size:0.98rem;font-weight:700;color:#F8FAFC;margin-bottom:4px;">🟢 今日 ({date_str}) 全盘无新调仓信号 · S5FI 市场宽度为 <span style="color:#38BDF8;font-weight:600;font-variant-numeric:tabular-nums;">{s5fi_val:.1f}%</span> ({_regime_banner_note})</div><div style="font-size:0.82rem;color:#94A3B8;">组合运行状态：{STRATEGY_VERSION} L0 底仓与 SGOV 贴息池正常运作，跨资产趋势与 D+{ENTRY_CONFIRM_WINDOW_DAYS} 确认窗口全天候自动监控中。</div></div>'
     st.markdown(command_no_signal_html, unsafe_allow_html=True)
 
 # 2. Multi-Broker Status Ribbon (Institutional Layout - Synchronized Equal Heights)
 # Prefer live per-account cash snapshots synced from broker APIs; fallback to ledger calculation if unavailable
 _acc_bal_snap = get_account_balances() or {}
-cash_tiger_main = float(_acc_bal_snap.get("老虎证券 - 综合账户", {}).get("cash", 325.37))
-cash_tiger_univ = float(_acc_bal_snap.get("老虎证券 - 环球账户", {}).get("cash", 14.42))
+cash_tiger_main = float(_acc_bal_snap.get("老虎证券 - 综合账户", {}).get("cash", 0.0))
+cash_tiger_univ = float(_acc_bal_snap.get("老虎证券 - 环球账户", {}).get("cash", 0.0))
 if "Charles Schwab (嘉信理财)" in _acc_bal_snap:
     cash_schwab = float(_acc_bal_snap["Charles Schwab (嘉信理财)"].get("cash", 0.0))
 else:
@@ -620,62 +704,47 @@ if not schwab_pos_rows.empty:
     schwab_pos_rows = schwab_pos_rows[schwab_pos_rows['shares'] > 0.0001]
 if not schwab_pos_rows.empty:
     schwab_tickers_str = ", ".join(schwab_pos_rows['ticker'].tolist())
-    schwab_status_line = f"运行状态: 活跃 · 持仓 ({schwab_tickers_str}) | 剩余可用现金 ${cash_schwab:,.2f}"
+    schwab_status_line = f"运行状态: 活跃 · {STRATEGY_VERSION} 主策略持仓 ({schwab_tickers_str}) | 可用现金 ${cash_schwab:,.2f}"
 else:
-    schwab_status_line = f"运行状态: 待命就绪 · ${cash_schwab:,.2f} 美元现金储备待命 (防守流动性与策略建仓备用)"
+    schwab_status_line = f"运行状态: 待命就绪 · ${cash_schwab:,.2f} 美元现金储备待命"
 
-st.markdown("""
-<style>
-.channel-ribbon-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 16px;
-    align-items: stretch;
-    margin-bottom: 14px;
-}
-@media (max-width: 900px) {
-    .channel-ribbon-grid {
-        grid-template-columns: 1fr;
-    }
-}
-.channel-card {
-    background: #111827;
-    border: 1px solid #1E293B;
-    border-radius: 6px;
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    box-sizing: border-box;
-    height: 100% !important;
-    min-height: 115px;
-}
-</style>
+univ_pos_rows = (
+    pos_active_df[pos_active_df['account'].astype(str).str.contains('环球', na=False)]
+    if (not pos_active_df.empty and 'account' in pos_active_df.columns) else pd.DataFrame()
+)
+if not univ_pos_rows.empty:
+    univ_pos_rows = univ_pos_rows[univ_pos_rows['shares'] > 0.0001]
+_univ_tickers_str = ", ".join(univ_pos_rows['ticker'].tolist()) if not univ_pos_rows.empty else "空仓"
+_univ_status_line = f"运行状态: 活跃 · 长期自主配置 ({_univ_tickers_str}) | 可用现金 ${cash_tiger_univ:,.2f}"
 
+_tiger_prime_equity = float(_acc_bal_snap.get("老虎证券 - 综合账户", {}).get("equity", 0.0))
+_tiger_prime_status_line = f"运行状态: 活跃 · 港股打新套利 + 留存余额 ${_tiger_prime_equity:,.2f} (主策略已迁至嘉信)"
+
+st.markdown(f"""
 <div class="channel-ribbon-grid">
     <div class="channel-card" style="border-top: 3px solid #38BDF8;">
         <div>
             <div style="font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #38BDF8;">CHANNEL 01 · QUANTITATIVE CORE</div>
-            <div style="font-size: 1.05rem; font-weight: 700; color: #F8FAFC; margin: 4px 0 6px 0;">老虎证券 · 综合账户</div>
+            <div style="font-size: 1.05rem; font-weight: 700; color: #F8FAFC; margin: 4px 0 6px 0;">Charles Schwab (嘉信理财)</div>
         </div>
-        <div style="font-size: 0.8rem; color: #94A3B8; line-height: 1.45;">运行状态: 活跃 · v2.29 美股量化主策略 + SGOV 贴息储备 + 港股打新套利</div>
+        <div style="font-size: 0.8rem; color: #94A3B8; line-height: 1.45;">{schwab_status_line}</div>
     </div>
     <div class="channel-card" style="border-top: 3px solid #10B981;">
         <div>
             <div style="font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #34D399;">CHANNEL 02 · DISCRETIONARY HOLDING</div>
             <div style="font-size: 1.05rem; font-weight: 700; color: #F8FAFC; margin: 4px 0 6px 0;">老虎证券 · 环球账户</div>
         </div>
-        <div style="font-size: 0.8rem; color: #94A3B8; line-height: 1.45;">运行状态: 活跃 · 长期自主配置 (MSFT, GOOGL, GOOG, NVDY, WBA.CVR)</div>
+        <div style="font-size: 0.8rem; color: #94A3B8; line-height: 1.45;">{_univ_status_line}</div>
     </div>
     <div class="channel-card" style="border-top: 3px solid #F59E0B;">
         <div>
-            <div style="font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #FBBF24;">CHANNEL 03 · SECONDARY EXPANSION</div>
-            <div style="font-size: 1.05rem; font-weight: 700; color: #F8FAFC; margin: 4px 0 6px 0;">Charles Schwab (嘉信理财)</div>
+            <div style="font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #FBBF24;">CHANNEL 03 · HK IPO &amp; RESERVE</div>
+            <div style="font-size: 1.05rem; font-weight: 700; color: #F8FAFC; margin: 4px 0 6px 0;">老虎证券 · 综合账户</div>
         </div>
-        <div style="font-size: 0.8rem; color: #94A3B8; line-height: 1.45;">__SCHWAB_STATUS__</div>
+        <div style="font-size: 0.8rem; color: #94A3B8; line-height: 1.45;">{_tiger_prime_status_line}</div>
     </div>
 </div>
-""".replace("__SCHWAB_STATUS__", schwab_status_line), unsafe_allow_html=True)
+""", unsafe_allow_html=True)
 
 # 3. Categorized Live Portfolio Holdings Snapshot
 strat_rows_html = ""
@@ -877,7 +946,7 @@ for item, cat_name in ordered_pos_tuples:
 df_holdings_tab = pd.DataFrame(table_rows)
 
 # Section 3: Core Strategy Attribution & Benchmark Performance
-st.markdown('<div class="section-eyebrow">03 / CORE STRATEGY ATTRIBUTION</div><div class="section-heading">v2.29 量化主策略独立归因与曲线对比 (Core Strategy Attribution)</div>', unsafe_allow_html=True)
+st.markdown(f'<div class="section-eyebrow">03 / CORE STRATEGY ATTRIBUTION</div><div class="section-heading">{STRATEGY_VERSION} 量化主策略独立归因与曲线对比 (Core Strategy Attribution)</div>', unsafe_allow_html=True)
 r2_c1, r2_c2, r2_c3, r2_c4, r2_c5 = st.columns(5)
 
 strat_us_net = max(0.0, live_nav_latest - hk_cum_profit)
@@ -887,7 +956,7 @@ with r2_c1:
         label="量化主账户净值 (Main Account NAV)",
         value=f"${live_nav_latest:,.2f}",
         delta=f"策略权益: ${strat_us_net:,.2f} | 打新: ${hk_cum_profit:,.2f}",
-        help="综合账户实盘总值，拆分为美股量化策略净资产与港股打新累积收益 (美股权益 + 港股打新 = 综合账户实盘总值)"
+        help="量化主账户实盘总值，拆分为美股量化策略净资产与港股打新累积收益 (美股权益 + 港股打新 = 主账户实盘总值)"
     )
 
 with r2_c2:
@@ -895,32 +964,32 @@ with r2_c2:
         label="策略已实现净收益 (Realized PnL)",
         value=f"${net_realized_pnl:+,.2f}",
         delta=f"{len(sell_trades)} 笔已平仓 (扣费净额)",
-        help=f"仅统计 v2.29 实盘量化主策略平仓交易净盈亏（已扣除 ${total_fee_sum:,.2f} 手续费），严格剔除非策略标的与手工归类订单 (如 NVDY, MSFT, GOOG 等)"
+        help=f"仅统计 {STRATEGY_VERSION} 实盘量化主策略平仓交易净盈亏（已扣除 ${total_fee_sum:,.2f} 手续费），严格剔除非策略标的与手工归类订单"
     )
 
 with r2_c3:
     st.metric(
         label="策略年化回报 (Strategy CAGR)",
         value=f"{us_live_cagr:.2f}%",
-        delta="基准期望 31.75%",
-        help="美股 v2.29 实盘年化收益率 (回测期望 31.75%)"
+        delta="基准期望 28.05%",
+        help=f"美股 {STRATEGY_VERSION} (C5) 实盘年化收益率 (全周期回测期望 28.05%)"
     )
 
 with r2_c4:
     st.metric(
         label="策略夏普比率 (Strategy Sharpe)",
         value=f"{live_sharpe:.3f}",
-        delta="基准期望 2.267",
-        help="美股 v2.29 实盘夏普比率 (回测期望 2.267)"
+        delta="基准期望 1.862",
+        help=f"美股 {STRATEGY_VERSION} (C5) 实盘夏普比率 (全周期回测期望 1.862，Calmar 3.04)"
     )
 
 with r2_c5:
     st.metric(
         label="策略历史最大回撤 (MaxDD)",
         value=f"{real_max_dd:.2f}%",
-        delta="回测基准 -10.75%",
+        delta="回测基准 -9.23%",
         delta_color="inverse",
-        help="美股 v2.29 实盘历史最大回撤 (回测基准 -10.75%)"
+        help=f"美股 {STRATEGY_VERSION} (C5) 实盘历史最大回撤 (全周期回测压入个位数 -9.23%)"
     )
 
 st.write("")
@@ -1028,7 +1097,7 @@ with col_chart:
                     legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5, font=dict(size=11, color="#94A3B8"))
                 )
                 st.plotly_chart(fig_line_2026, use_container_width=True)
-                st.caption("📌 策略实盘基准：2026-01-15 起步资金 $99,215.41 锚点对齐。100% 隔离 2018-2025 历史旧出入金，真实衡量 v2.29 实盘主策略 Alpha 与回撤。")
+                st.caption(f"📌 策略实盘基准：{STRATEGY_START_DATE} 起步资金 ${STRATEGY_BASE_CAPITAL:,.2f} 锚点对齐。100% 隔离 2018-2025 历史旧出入金，真实衡量 {STRATEGY_VERSION} 实盘主策略 Alpha 与回撤。")
 
         # ── Tab 2: 全生命周期 (2018 至今 · TWR单位净值法 剔除出入金) ─────────────
         with tab_b2:
@@ -1973,11 +2042,11 @@ with tab_stats:
 
 
 # =========================================================================
-# 移动端收益分享卡片 (Mobile Performance Summary · 9:16 抖音/小红书引流海报)
+# 移动端收益战报卡片 (Mobile Performance Summary · 9:16 高清战报)
 # =========================================================================
 st.write("---")
-st.markdown('<div class="section-eyebrow">08 / 抖音与小红书高清海报</div><div class="section-heading">移动端收益分享卡片 (9:16 高级引流海报 · 一键导出)</div>', unsafe_allow_html=True)
-st.caption("隐私合规：100% 零绝对资金暴露（全百分比与比率呈现）。9:16 竖版机构级视觉设计，内置标普500超额对比钩子，支持一键导出 3x 超清 PNG 海报直发抖音/小红书/朋友圈。")
+st.markdown('<div class="section-eyebrow">08 / MOBILE PERFORMANCE CARD</div><div class="section-heading">移动端收益战报卡片 (9:16 高清导出 · 零绝对资金暴露)</div>', unsafe_allow_html=True)
+st.caption("隐私合规：100% 零绝对资金暴露（全百分比与比率呈现）。9:16 竖版机构级视觉设计，内置标普500超额对比与 v2.30 风控摘要，支持一键导出 3x 超清 PNG 战报卡片。")
 
 today_str = datetime.date.today().strftime("%Y-%m-%d")
 df_nav_spark = get_nav_history()
@@ -2099,11 +2168,12 @@ html_pure_card = build_mobile_poster_html(
     end_dot_x=end_dot_x,
     end_dot_y=end_dot_y,
     cf_yield_pct=cf_yield_pct,
+    strategy_version=STRATEGY_VERSION,
 )
 components.html(html_pure_card, height=840)
 
 st.divider()
 
 # Footer
-st.caption("v2.29 投资组合与量化执行终端 | 自动数据生成与分析引擎 | 100% 本地与云端双向同步")
+st.caption(f"{STRATEGY_VERSION} 投资组合与量化执行终端 | 自动数据生成与分析引擎 | 100% 本地与云端双向同步")
 

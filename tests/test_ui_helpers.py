@@ -12,13 +12,13 @@ import numpy as np
 # Ensure project root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from ui.helpers import clean_account_label, get_app_secret
+from ui.helpers import clean_account_label, get_app_secret, compute_v230_regime_snapshot
 from ui.poster import build_mobile_poster_html
 from ui.styles import GLOBAL_TERMINAL_CSS, inject_global_terminal_styles
 
 
 class TestUIHelpers(unittest.TestCase):
-    """Tests for privacy masking, secret resolution, styles, and share poster HTML."""
+    """Tests for privacy masking, secret resolution, styles, v2.30 regime, and share card HTML."""
 
     def test_clean_account_label_masks_sensitive_numbers(self):
         self.assertEqual(clean_account_label("老虎证券 - 综合账户 (638812)"), "老虎证券 - 综合账户")
@@ -62,12 +62,15 @@ class TestUIHelpers(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertTrue(captured[0][1])
         self.assertIn("color-scheme: dark", GLOBAL_TERMINAL_CSS)
+        self.assertIn("--bg-canvas:", GLOBAL_TERMINAL_CSS)
+        self.assertIn(".regime-strip-grid", GLOBAL_TERMINAL_CSS)
+        self.assertIn("@media (forced-colors: active)", GLOBAL_TERMINAL_CSS)
         self.assertIn("<style>", captured[0][0])
 
-    def test_build_mobile_poster_html_zero_dollar_exposure(self):
+    def test_build_mobile_poster_html_zero_dollar_exposure_and_no_follow_cta(self):
         html = build_mobile_poster_html(
-            today_str="2026-11-19",
-            live_days=245,
+            today_str="2026-12-05",
+            live_days=260,
             total_live_ret_pct=18.52,
             alpha_card_pct=6.14,
             spy_card_ret=12.38,
@@ -77,7 +80,7 @@ class TestUIHelpers(unittest.TestCase):
             us_live_ret_pct=15.40,
             us_live_cagr=24.10,
             hk_contrib_pct=3.12,
-            html_signals_rows="<div class='sig-row'><span>NVDA</span><span>HOLD</span></div>",
+            html_signals_rows="<div class='sig-row'><span>JEPQ</span><span>HOLD</span></div>",
             svg_fill_path="M 0,68 L 320,10 L 320,68 Z",
             svg_path="M 0,68 L 320,10",
             end_dot_x=320.0,
@@ -87,9 +90,15 @@ class TestUIHelpers(unittest.TestCase):
         self.assertIn('name="color-scheme" content="dark"', html)
         self.assertIn('crossorigin="anonymous"', html)
         self.assertIn("function downloadPoster()", html)
+        self.assertIn("V2.30", html)
+        self.assertIn("quant_v230_report_2026-12-05.png", html)
         self.assertIn("+18.52%", html)
         self.assertIn("+6.1%", html)
         self.assertIn("-4.2%", html)
+
+        # Must NOT contain follow/promo CTA
+        self.assertNotIn("关注主页", html)
+        self.assertNotIn("引流海报", html)
 
         # Privacy assertion: capture card must contain zero dollar amounts or raw account IDs
         match = re.search(r'<div id="capture-card".*?</div>\s*<button', html, flags=re.DOTALL)
@@ -99,6 +108,49 @@ class TestUIHelpers(unittest.TestCase):
         for sensitive_id in ("638812", "U9959007", "56169533"):
             self.assertNotIn(sensitive_id, card_html)
 
+    def test_compute_v230_regime_snapshot_normal_bear_and_missing(self):
+        import tempfile
+        import pandas as pd
+
+        # 1. Missing directory / file -> fail-safe UNKNOWN
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res_missing = compute_v230_regime_snapshot(tmpdir)
+            self.assertEqual(res_missing["status"], "UNKNOWN")
+            self.assertFalse(res_missing["bear_defense"])
+            self.assertAlmostEqual(res_missing["target_jepq_pct"], 0.60)
+
+            # 2. Downtrend below EMA200 with bearish ST -> BEAR_DEFENSE (25% JEPQ / 75% SGOV)
+            dates = pd.date_range("2025-01-01", periods=250, freq="B")
+            prices = np.concatenate([np.linspace(500.0, 560.0, 180), np.linspace(560.0, 420.0, 70)])
+            df_bear = pd.DataFrame({
+                "Open": prices,
+                "High": prices * 1.01,
+                "Low": prices * 0.99,
+                "Close": prices,
+            }, index=dates)
+            df_bear.to_csv(os.path.join(tmpdir, "QQQ.csv"))
+            res_bear = compute_v230_regime_snapshot(tmpdir)
+            self.assertEqual(res_bear["status"], "BEAR_DEFENSE")
+            self.assertTrue(res_bear["bear_defense"])
+            self.assertAlmostEqual(res_bear["target_jepq_pct"], 0.25)
+            self.assertAlmostEqual(res_bear["target_sgov_pct"], 0.75)
+
+            # 3. Uptrend above EMA200 with bullish ST -> NORMAL (60% JEPQ / 40% SGOV)
+            prices_bull = np.linspace(420.0, 580.0, 250)
+            df_bull = pd.DataFrame({
+                "Open": prices_bull,
+                "High": prices_bull * 1.01,
+                "Low": prices_bull * 0.99,
+                "Close": prices_bull,
+            }, index=dates)
+            df_bull.to_csv(os.path.join(tmpdir, "QQQ.csv"))
+            res_bull = compute_v230_regime_snapshot(tmpdir)
+            self.assertEqual(res_bull["status"], "NORMAL")
+            self.assertFalse(res_bull["bear_defense"])
+            self.assertAlmostEqual(res_bull["target_jepq_pct"], 0.60)
+            self.assertAlmostEqual(res_bull["target_sgov_pct"], 0.40)
+
 
 if __name__ == "__main__":
     unittest.main()
+
